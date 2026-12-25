@@ -45,6 +45,74 @@ const styleRow = (): FocusGrid[number] => responsePresets.map((_, i) => ({
 }));
 
 export function Home(p: Props) {
+  if (p.link.kind === 'up' && p.link.status.lsc?.enabled) return <LscHome {...p} />;
+  return <OriginalHome {...p} />;
+}
+
+// The LSC output uses the TV's capture directly; no ESP32 controller is required.
+function LscHome(p: Props) {
+  const status = p.link.kind === 'up' ? p.link.status : p.prev;
+  const lsc = status?.lsc;
+  const paused = status?.capture.state === 'paused';
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(false);
+  const toggle = async () => {
+    if (busy) return;
+    setBusy(true);
+    setError(false);
+    try {
+      const r = await p.backend.service.command(paused ? 'resume' : 'pause');
+      setError(!r.ok);
+    } catch { setError(true); }
+    finally { setBusy(false); }
+  };
+  p.bindKeys((key) => {
+    if (key === 'left') return 'rail';
+    if (key === 'back') return false;
+    if (key === 'ok') { void toggle(); return true; }
+    return true;
+  });
+  const state = lsc?.state === 'streaming' ? 'Synchronisation active'
+    : lsc?.state === 'connecting' ? 'Connexion'
+      : lsc?.state === 'retrying' ? 'Reconnexion' : 'En attente';
+  return (
+    <main class="main">
+      <header class="header">
+        <div class="header-titles">
+          <h1>Ambilight LSC — TEST</h1>
+          <p class="subtitle">Samsung · Liaison locale directe</p>
+        </div>
+        <div class="home-status">
+          <StatusPill tone={lsc?.state === 'streaming' ? 'ok' : 'warn'}>LSC<span class="home-status-value">{paused ? 'Pause' : state}</span></StatusPill>
+        </div>
+      </header>
+      <section class="tiles">
+        <Card class="tile-big" focused={p.active}>
+          <div class="spread"><span class="ui-label">Synchronisation</span><Switch on={!paused} /></div>
+          <span class="ui-value-xl">{paused ? 'Pause' : 'Active'}</span>
+          <span class="ui-desc">{busy ? 'Commande en cours…' : error ? 'Commande non confirmée' : 'OK : pause / reprise de la capture'}</span>
+        </Card>
+        <Card class="tile-big">
+          <span class="ui-label">Commandes LED confirmées</span>
+          <span class="ui-value-xl ui-num">{lsc?.commands ?? 0}</span>
+          <span class="ui-desc">Erreurs récupérables : {lsc?.errors ?? 0}</span>
+        </Card>
+        <Card class="tile-big">
+          <span class="ui-label">Configuration TEST</span>
+          <span class="ui-value-xl">3 zones</span>
+          <span class="ui-desc">Luminosité maximale : 40 %</span>
+        </Card>
+      </section>
+      <Card class="style-card">
+        <span class="ui-label">La TV envoie directement les couleurs au boîtier LSC.</span>
+        <span class="ui-muted">La pause libère la connexion sans éteindre le ruban. Le réglage des zones reste expérimental.</span>
+      </Card>
+      <Footer><KeyHint k="OK">Pause / reprise</KeyHint><KeyHint k="◀">Menu</KeyHint><KeyHint k="↩">Retour TV</KeyHint></Footer>
+    </main>
+  );
+}
+
+function OriginalHome(p: Props) {
   const { link, controllers, actions, problems } = p;
   const status = link.kind === 'up' ? link.status : null;
   const problem = problems[0] as Problem | undefined;

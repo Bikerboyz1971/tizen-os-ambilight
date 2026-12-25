@@ -13,6 +13,7 @@
     "esp32": { "$ref": "#/$defs/Esp32OutputStatus" },
     "hyperhdr": { "$ref": "#/$defs/HyperHdrOutputStatus" },
     "outputs": { "$ref": "#/$defs/OutputsStatus" },
+    "lsc": { "$ref": "#/$defs/LscOutputStatus" },
     "configWarnings": {
       "type": "array",
       "items": { "type": "string" },
@@ -20,6 +21,19 @@
     }
   },
   "$defs": {
+    "LscOutputStatus": {
+      "title": "LscOutputStatus",
+      "description": "Optional experimental native LSC local output (no credentials).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "state", "commands", "errors"],
+      "properties": {
+        "enabled": { "const": true },
+        "state": { "enum": ["waiting", "connecting", "streaming", "retrying"] },
+        "commands": { "type": "integer", "minimum": 0 },
+        "errors": { "type": "integer", "minimum": 0 }
+      }
+    },
     "OutputsSource": {
       "title": "OutputsSource",
       "enum": ["package", "saved"],

@@ -24,6 +24,7 @@
   <ItemGroup>
     <PackageReference Include="Tizen.NET.API6" Version="6.0.0.14995" />
     <PackageReference Include="Google.FlatBuffers" Version="25.2.10" />
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.6.2" />
   </ItemGroup>
 
 </Project>

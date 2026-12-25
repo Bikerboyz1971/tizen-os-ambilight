@@ -34,6 +34,7 @@
   <ItemGroup>
     <!-- Apache-2.0; used to encode HyperHDR FlatBuffers messages (HyperHdrProtocol.cs) -->
     <PackageReference Include="Google.FlatBuffers" Version="25.2.10" />
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.6.2" />
   </ItemGroup>
 
 </Project>

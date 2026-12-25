@@ -1,0 +1,35 @@
+name: LSC TV TEST
+on:
+  push:
+    branches: [lsc-test-v1.4.2]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Native LSC wire and loopback tests
+        run: dotnet run --project .github/lsc-tests/LscTests.csproj
+      - name: Compile Tizen API 6 service
+        run: dotnet build .github/tv-service-check/ServiceCheck.csproj -warnaserror:CS0168,CS0219,CS0162
+      - name: Existing service tests
+        run: dotnet run --project .github/tv-service-check/Tests/ServiceTests.csproj
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - run: npm run protocol:check && npm run protocol:type-check && npm run protocol:test
+      - name: TV launcher type check
+        working-directory: tv/app
+        run: npm ci && npm run typecheck
+  package:
+    needs: checks
+    uses: ./.github/workflows/tv-package.yml

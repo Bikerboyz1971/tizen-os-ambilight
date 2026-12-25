@@ -163,7 +163,7 @@ namespace Service
         // Warnings are the configWarnings.
         public static void WriteService(Utf8JsonWriter w, string version, CaptureStatus capture,
             Action<Utf8JsonWriter> esp32, Action<Utf8JsonWriter> hyperHdr, OutputConfig outputs,
-            CaptureSettings captureSettings = null)
+            CaptureSettings captureSettings = null, Action<Utf8JsonWriter> lsc = null)
         {
             w.WriteStartObject();
             w.WriteString("version", version);
@@ -178,6 +178,7 @@ namespace Service
             WriteOutput(w, esp32);
             w.WritePropertyName("hyperhdr");
             WriteOutput(w, hyperHdr);
+            if (lsc != null) { w.WritePropertyName("lsc"); lsc(w); }
             w.WritePropertyName("outputs");
             outputs.WriteJson(w);
             w.WriteStartArray("configWarnings");

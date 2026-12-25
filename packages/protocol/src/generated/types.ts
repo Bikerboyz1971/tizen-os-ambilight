@@ -844,11 +844,27 @@ export interface ServiceStatus {
    * invalid HyperHDR section in res/ambilight.json shows here as `enabled: false`.
    */
   outputs: OutputsStatus
+  /** Optional experimental native LSC local output (no credentials). */
+  lsc?: LscOutputStatus
   /**
    * Problems found in the settings in effect: res/ambilight.json (the affected outputs are
    * disabled), or saved output or capture settings that could not be used (their defaults apply).
    */
   configWarnings: string[]
+}
+
+/** Optional experimental native LSC local output (no credentials). */
+export interface LscOutputStatus {
+  enabled: true
+  state: 'waiting' | 'connecting' | 'streaming' | 'retrying'
+  /**
+   * @minimum 0
+   */
+  commands: number
+  /**
+   * @minimum 0
+   */
+  errors: number
 }
 
 /**

@@ -19,6 +19,7 @@ namespace Service
         // Swapped by ApplyOutputs (main thread), read by OnFrame (capture thread).
         private volatile Esp32Output _esp32;
         private volatile HyperHdrOutput _hyperHdr;
+        private LscOutput _lsc;
         private OutputConfig _config;   // in effect; main thread only
         // Swapped by set-capture (main thread), read by the capture thread before every frame.
         private volatile CaptureSettings _captureSettings;
@@ -127,6 +128,7 @@ namespace Service
 
             // Queued until a log host is known (see SendLog), so these aren't lost.
             SendLog("Runtime", Invariant($"version={_version ?? "unknown"} dotnet={Environment.Version} serverGc={GCSettings.IsServerGC} gcLatency={_initialGcLatency}->{GCSettings.LatencyMode} culture={CultureInfo.CurrentCulture.Name} heap={GC.GetTotalMemory(false)}"));
+            _lsc = LscOutput.Load(Path.Combine(DirectoryInfo.Resource, "lsc.json"));
             ApplyOutputs(config);
             LogCaptureSettings(_captureSettings);
 
@@ -178,7 +180,7 @@ namespace Service
             return StatusJson.Build(w => StatusJson.WriteService(w, _version, _captureStatus,
                 esp32 != null ? (Action<Utf8JsonWriter>)esp32.WriteStatus : null,
                 hyperHdr != null ? (Action<Utf8JsonWriter>)hyperHdr.WriteStatus : null,
-                _config, _captureSettings));
+                _config, _captureSettings, _lsc != null ? (Action<Utf8JsonWriter>)_lsc.WriteStatus : null));
         }
 
         // Called on the capture thread for every frame; must not block. The outputs can be
@@ -187,6 +189,7 @@ namespace Service
         {
             _esp32?.Send(frame);        // UDP, non-blocking
             _hyperHdr?.Offer(frame);    // mailbox; sent on the HyperHDR thread
+            _lsc?.Offer(frame);         // non-blocking native LSC mailbox
         }
 
         #endregion
@@ -307,6 +310,7 @@ namespace Service
         protected override void OnTerminate()
         {
             _capture?.Dispose();
+            _lsc?.Dispose();
             _statusPort?.Dispose();
             _hyperHdr?.Dispose();
             _esp32?.Dispose();

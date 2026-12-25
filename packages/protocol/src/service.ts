@@ -191,6 +191,12 @@ function checkServiceStatus(s: Json): ServiceStatus {
     expect(typeof h.endpoint === 'string' && typeof h.connected === 'boolean', 'status.hyperhdr')
   }
 
+  if (s.lsc !== undefined) {
+    const l = object(s.lsc, 'status.lsc')
+    expect(l.enabled === true && ['waiting', 'connecting', 'streaming', 'retrying'].includes(l.state as string), 'status.lsc.state')
+    expect(typeof l.commands === 'number' && typeof l.errors === 'number', 'status.lsc counters')
+  }
+
   const o = object(s.outputs, 'status.outputs')
   expect(oneOf(o.source, OutputsSourceValues), 'status.outputs.source')
   expect(typeof object(o.esp32, 'status.outputs.esp32').enabled === 'boolean', 'status.outputs.esp32.enabled')

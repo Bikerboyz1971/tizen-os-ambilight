@@ -44,7 +44,7 @@ dotnet build "$WORK/service/Service.csproj" -c Release -v:m -nologo
 TPK="$(find "$WORK/service/bin/Release" -name '*.tpk' | head -n 1)"
 [ -n "$TPK" ] || { echo "no .tpk built" >&2; exit 1; }
 unzip -l "$TPK"
-for f in tizen-manifest.xml bin/Service.dll bin/Google.FlatBuffers.dll res/ambilight.json shared/res/Service.png; do
+for f in tizen-manifest.xml bin/Service.dll bin/Google.FlatBuffers.dll bin/BouncyCastle.Cryptography.dll res/lsc.json res/ambilight.json shared/res/Service.png; do
     unzip -l "$TPK" | grep -q " $f\$" || { echo "$f is missing from the .tpk" >&2; exit 1; }
 done
 
@@ -77,7 +77,7 @@ run_cli "$TZ" pack -t wgt -k "$TPK" -b "$WORK/web.wgt" -o "$WGT"
 NAME="ambilight-tv-v$VERSION.wgt"
 cp "$WGT" "$OUT/$NAME"
 unzip -l "$OUT/$NAME"
-for f in config.xml index.html assets/app.js assets/app.css Service.dll ambilight.json; do
+for f in config.xml index.html assets/app.js assets/app.css Service.dll BouncyCastle.Cryptography.dll lsc.json ambilight.json; do
     unzip -l "$OUT/$NAME" | grep -q "$f" || { echo "$f is missing from the .wgt" >&2; exit 1; }
 done
 (cd "$OUT" && sha256sum "$NAME" > SHA256SUMS-tv.txt)
