@@ -67,6 +67,9 @@ namespace Service
         private bool _groupSent;
         private int[] _waitingCycles;
         private long _sessionReadyAt;
+        // The old 7/8 values from experimental builds intentionally stay precise.
+        // 9/10 are explicit opt-ins using only the already existing 1.6.3 modes.
+        private bool Responsive => _settings.MaxFps == 9 || _settings.MaxFps == 10;
         private int TargetIntervalMs => Math.Max(SafeControlIntervalMs, 500 / Math.Max(1, _settings.MaxFps));
 
         private long _framesSent;
@@ -86,7 +89,7 @@ namespace Service
             _preciseGroups = BuildZoneGroups(zones, settings.Clockwise, settings.StartOffset, 0);
             // 5/6 are explicit mode selections in the pre-existing maxFps field.
             // Legacy values, including 2 and 4, still mean precise. No config migration.
-            int mode = settings.MaxFps == 5 ? 3 : settings.MaxFps == 6 ? 6 : 0;
+            int mode = settings.MaxFps == 5 || settings.MaxFps == 9 ? 3 : settings.MaxFps == 6 ? 6 : 0;
             _selectedGroups = mode == 0 ? _preciseGroups : BuildZoneGroups(zones, settings.Clockwise, settings.StartOffset, mode);
         }
 
@@ -372,8 +375,23 @@ namespace Service
 
                 int tau = sceneCut ? Math.Min(40, _settings.SmoothingMs) : _settings.SmoothingMs;
                 double alpha = tau <= 0 ? 1.0 : (1.0 - Math.Exp(-dtMs / (double)tau));
-                for (int i = 0; i < targetRgb.Length; i++)
-                    _smoothRgb[i] += (targetRgb[i] - _smoothRgb[i]) * alpha;
+                if (!Responsive)
+                {
+                    // Exactly the 1.6.3 filtering algorithm for all original modes.
+                    for (int i = 0; i < targetRgb.Length; i++)
+                        _smoothRgb[i] += (targetRgb[i] - _smoothRgb[i]) * alpha;
+                }
+                else
+                {
+                    // React to hue changes even with little change in luma, without
+                    // changing the original RGB/HSV conversion or saturation.
+                    for (int i = 0; i < targetRgb.Length; i += 3)
+                    {
+                        double a = ResponsiveAlpha(_smoothRgb, targetRgb, i, alpha);
+                        for (int c = 0; c < 3; c++)
+                            _smoothRgb[i+c] += (targetRgb[i+c] - _smoothRgb[i+c]) * a;
+                    }
+                }
             }
 
             if (_lastSentRgb == null || _lastSentRgb.Length != zones * 3)
@@ -413,7 +431,7 @@ namespace Service
             }
 
             // Une seule commande par cycle, unitaire ou groupee: 4 cmd/s maximum.
-            var item = SelectZone(candidates);
+            var item = Responsive ? SelectResponsiveZone(candidates, groups == _preciseGroups ? 4 : 2) : SelectZone(candidates);
             var members = groups[item.zoneIndex];
             SendZoneDps61(members, item.r, item.g, item.b, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
             // Cache de transmission (pas un ACK). En cas de rejet, tout est invalide.
@@ -444,6 +462,25 @@ namespace Service
             foreach (var c in candidates)
             {
                 bool older = (c.age >= 8 || best.age >= 8) && c.age != best.age;
+                if (older ? c.age > best.age : c.delta > best.delta) best = c;
+            }
+            return best;
+        }
+
+        internal static double ResponsiveAlpha(double[] previous, byte[] target, int offset, double alpha)
+        {
+            double delta = Math.Max(Math.Abs(target[offset] - previous[offset]),
+                Math.Max(Math.Abs(target[offset+1] - previous[offset+1]), Math.Abs(target[offset+2] - previous[offset+2])));
+            return delta >= 48 ? 1.0 : alpha;
+        }
+
+        internal static (int zoneIndex, int delta, byte r, byte g, byte b, int age) SelectResponsiveZone(
+            List<(int zoneIndex, int delta, byte r, byte g, byte b, int age)> candidates, int maxWait)
+        {
+            var best = candidates[0];
+            foreach (var c in candidates)
+            {
+                bool older = (c.age >= maxWait || best.age >= maxWait) && c.age != best.age;
                 if (older ? c.age > best.age : c.delta > best.delta) best = c;
             }
             return best;

@@ -123,6 +123,69 @@ namespace Service
             }
             listener.Stop();
             LscGroupedRuntimeTest();
+            LscResponsiveModeTest(9, true);
+            LscResponsiveModeTest(10, false);
+            LscResponsiveModeTest(7, false);  // old experimental value -> original precise protocol
+            LscResponsiveModeTest(8, false);
+            Check(LscTuyaOutput.ResponsiveAlpha(new double[]{255,0,0}, new byte[]{0,0,255},0,.1) == 1 &&
+                  LscTuyaOutput.ResponsiveAlpha(new double[]{100,100,100}, new byte[]{105,102,100},0,.1) == .1,
+                  "Responsive mode snaps large hue change but filters minor variation");
+            var priorities = new List<(int zoneIndex, int delta, byte r, byte g, byte b, int age)> {
+                (0,255,255,0,0,1), (1,12,0,0,255,2) };
+            Check(LscTuyaOutput.SelectZone(priorities).zoneIndex == 0 &&
+                  LscTuyaOutput.SelectResponsiveZone(priorities,2).zoneIndex == 1,
+                  "Responsive scheduling updates waiting side earlier, original selector unchanged");
+        }
+
+        private static void LscResponsiveModeTest(int mode, bool grouped)
+        {
+            var key = Encoding.ASCII.GetBytes("0123456789abcdef");
+            var listener = new TcpListener(IPAddress.Loopback,0);
+            listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            int stage = 0;
+            var server = Task.Run(() =>
+            {
+                using var client = listener.AcceptTcpClient();
+                client.ReceiveTimeout = 5000;
+                var stream = client.GetStream();
+                var session = LscMockHandshake(stream,key);
+                var seen = new HashSet<byte>();
+                long previous = 0;
+                foreach (int hue in new[] {0,240})
+                {
+                    seen.Clear();
+                    for (int i = 0; i < (grouped ? 3 : 1); i++)
+                    {
+                        var p = LscMockReadDps(stream,session);
+                        long at = Environment.TickCount64;
+                        if (previous != 0 && at-previous < 220) throw new IOException("unexpected command burst");
+                        previous = at;
+                        if (BinaryPrimitives.ReadUInt16BigEndian(p.bytes.AsSpan(5,2)) != hue)
+                            throw new IOException("expected current hue");
+                        if (grouped ? p.bytes.Length <= 13 : p.bytes.Length != 13)
+                            throw new IOException("unexpected wire format");
+                        for (int j = 12; j < p.bytes.Length; j++)
+                            if (!seen.Add(p.bytes[j])) throw new IOException("duplicate group member");
+                    }
+                    if (grouped && seen.Count != 20) throw new IOException("three original groups must cover 20 zones");
+                    Volatile.Write(ref stage,1);
+                }
+            });
+            using (var output = new LscTuyaOutput(new LscTuyaSettings {
+                Enabled = true, Host = "127.0.0.1", Port = port, DeviceId = "synthetic",
+                LocalKey = "0123456789abcdef", MaxFps = mode, Segments = 20,
+                SmoothingMs = mode >= 9 ? 180 : 0, Clockwise = false
+            }, (_,_) => {}))
+            {
+                output.Start();
+                long end = Environment.TickCount64 + 10000;
+                while (!server.IsCompleted && Environment.TickCount64 < end)
+                { output.Offer(Volatile.Read(ref stage) == 0 ? SolidEdge(255,0,0) : SolidEdge(0,0,255)); Thread.Sleep(20); }
+                Check(server.Status == TaskStatus.RanToCompletion, $"Mode {mode}: original wire, bounded cadence, current red/blue, no ACK");
+                if (server.IsFaulted) Console.WriteLine(server.Exception?.GetBaseException().Message);
+            }
+            listener.Stop();
         }
 
         private static void LscGroupedRuntimeTest()
