@@ -43,6 +43,7 @@ namespace Service
                 if (error == null)
                 {
                     saved.Warnings.AddRange(package._imageSizeWarnings);
+                    saved.LoadLscGains(savedPath + ".lsc-gains.json");
                     return saved;
                 }
                 problem = $"saved outputs {savedPath} are invalid ({error})";
@@ -153,7 +154,7 @@ namespace Service
 
                 if (root.TryGetProperty("lscTuya", out var lsc))
                 {
-                    result.LscTuya = LscTuyaSettings.ParseStrict(lsc, existingLocalKey, errors);
+                    result.LscTuya = LscTuyaSettings.ParseStrict(lsc, existingLocalKey, errors, existingLsc);
                 }
                 else if (existingLsc != null) result.LscTuya = existingLsc;
             }
@@ -162,7 +163,37 @@ namespace Service
             return null;
         }
 
-        public void Save(string path) => SettingsFile.WriteAtomic(path, StatusJson.Build(WriteSaved));
+        // Preserve the exact 1.6.4 saved-output schema (including the local key).
+        // Side gains are non-secret, separate, and ignored safely by older versions.
+        public void Save(string path)
+        {
+            SettingsFile.WriteAtomic(path, StatusJson.Build(WriteSaved));
+            string gainsPath = path + ".lsc-gains.json";
+            if (LscTuya.GainLeft != 100 || LscTuya.GainTop != 100 || LscTuya.GainRight != 100 || File.Exists(gainsPath))
+                SettingsFile.WriteAtomic(gainsPath, StatusJson.Build(w => {
+                    w.WriteStartObject();
+                    w.WriteNumber("gainLeft", LscTuya.GainLeft);
+                    w.WriteNumber("gainTop", LscTuya.GainTop);
+                    w.WriteNumber("gainRight", LscTuya.GainRight);
+                    w.WriteEndObject();
+                }));
+        }
+
+        private void LoadLscGains(string path)
+        {
+            if (!File.Exists(path)) return;
+            try
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(path));
+                var errors = new List<string>();
+                int left = LscTuyaSettings.ReadGain(doc.RootElement, "gainLeft", 100, errors);
+                int top = LscTuyaSettings.ReadGain(doc.RootElement, "gainTop", 100, errors);
+                int right = LscTuyaSettings.ReadGain(doc.RootElement, "gainRight", 100, errors);
+                if (errors.Count != 0) throw new FormatException("invalid side gain");
+                LscTuya.GainLeft = left; LscTuya.GainTop = top; LscTuya.GainRight = right;
+            }
+            catch (Exception) { Warnings.Add("LSC side gains invalid — using defaults; connection settings preserved"); }
+        }
 
         private void WriteSaved(Utf8JsonWriter w)
         {
@@ -356,6 +387,10 @@ namespace Service
         public int StartOffset { get; internal set; } = 0;
         public double Brightness { get; internal set; } = 0.8;
         public double Saturation { get; internal set; } = 1.0;
+        public int GainLeft { get; internal set; } = 100;
+        public int GainTop { get; internal set; } = 100;
+        public int GainRight { get; internal set; } = 100;
+        public int GainForSide(int side) => side == 0 ? GainLeft : side == 1 ? GainTop : GainRight;
         public int SmoothingMs { get; internal set; } = 180;
         public int MaxFps { get; internal set; } = 2;
         public int ChangeThreshold { get; internal set; } = 10;
@@ -369,6 +404,7 @@ namespace Service
             && DeviceId == other.DeviceId && LocalKey == other.LocalKey
             && Segments == other.Segments && Clockwise == other.Clockwise && StartOffset == other.StartOffset
             && Math.Abs(Brightness - other.Brightness) < 1e-6 && Math.Abs(Saturation - other.Saturation) < 1e-6
+            && GainLeft == other.GainLeft && GainTop == other.GainTop && GainRight == other.GainRight
             && SmoothingMs == other.SmoothingMs && MaxFps == other.MaxFps
             && ChangeThreshold == other.ChangeThreshold && AutoActivate == other.AutoActivate;
 
@@ -414,7 +450,7 @@ namespace Service
             return s;
         }
 
-        internal static LscTuyaSettings ParseStrict(JsonElement obj, string existingLocalKey, List<string> errors)
+        internal static LscTuyaSettings ParseStrict(JsonElement obj, string existingLocalKey, List<string> errors, LscTuyaSettings existing = null)
         {
             var s = new LscTuyaSettings();
             if (obj.ValueKind != JsonValueKind.Object)
@@ -426,7 +462,7 @@ namespace Service
             OutputConfig.OnlyKeys(obj, "lscTuya.", errors,
                 "enabled", "host", "port", "deviceId", "localKey", "hasLocalKey",
                 "segments", "clockwise", "startOffset", "brightness", "saturation",
-                "smoothingMs", "maxFps", "changeThreshold", "autoActivate");
+                "smoothingMs", "maxFps", "changeThreshold", "autoActivate", "gainLeft", "gainTop", "gainRight");
 
             s.Enabled = OutputConfig.StrictBool(obj, "enabled", "lscTuya", errors);
 
@@ -472,6 +508,9 @@ namespace Service
             if (obj.TryGetProperty("autoActivate", out var aa) && (aa.ValueKind == JsonValueKind.True || aa.ValueKind == JsonValueKind.False))
                 s.AutoActivate = aa.GetBoolean();
 
+            s.GainLeft = ReadGain(obj, "gainLeft", existing?.GainLeft ?? 100, errors);
+            s.GainTop = ReadGain(obj, "gainTop", existing?.GainTop ?? 100, errors);
+            s.GainRight = ReadGain(obj, "gainRight", existing?.GainRight ?? 100, errors);
             if (s.StartOffset >= s.Segments) errors.Add("lscTuya.startOffset must be less than segments");
             if (s.Enabled)
             {
@@ -481,6 +520,14 @@ namespace Service
                     errors.Add("lscTuya.localKey doit comporter exactement 16 caracteres");
             }
             return s;
+        }
+
+        internal static int ReadGain(JsonElement obj, string name, int fallback, List<string> errors)
+        {
+            if (obj.ValueKind != JsonValueKind.Object) { errors.Add("invalid side gain object"); return fallback; }
+            if (!obj.TryGetProperty(name, out var value)) return fallback;
+            if (value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out int gain) && gain >= 0 && gain <= 200) return gain;
+            errors.Add("lscTuya." + name + " must be 0..200"); return fallback;
         }
 
         public void WriteJson(Utf8JsonWriter w, bool includeSecretKey)
@@ -497,6 +544,12 @@ namespace Service
             w.WriteNumber("startOffset", StartOffset);
             w.WriteNumber("brightness", Brightness);
             w.WriteNumber("saturation", Saturation);
+            if (!includeSecretKey)
+            {
+                w.WriteNumber("gainLeft", GainLeft);
+                w.WriteNumber("gainTop", GainTop);
+                w.WriteNumber("gainRight", GainRight);
+            }
             w.WriteNumber("smoothingMs", SmoothingMs);
             w.WriteNumber("maxFps", MaxFps);
             w.WriteNumber("changeThreshold", ChangeThreshold);

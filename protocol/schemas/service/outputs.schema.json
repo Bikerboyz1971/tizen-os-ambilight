@@ -149,6 +149,9 @@
           "maximum": 2,
           "default": 1.0
         },
+        "gainLeft": { "type": "integer", "minimum": 0, "maximum": 200, "default": 100 },
+        "gainTop": { "type": "integer", "minimum": 0, "maximum": 200, "default": 100 },
+        "gainRight": { "type": "integer", "minimum": 0, "maximum": 200, "default": 100 },
         "smoothingMs": {
           "type": "integer",
           "minimum": 0,

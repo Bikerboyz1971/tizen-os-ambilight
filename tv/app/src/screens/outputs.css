@@ -226,3 +226,27 @@
   font-weight: 500;
 }
 .out-full .out-card-sub { font-size: 17px; white-space: normal; }
+
+/* LSC-only compact layout: keep all remote-focusable controls within the TV viewport. */
+.outputs-lsc .out-cards { margin-top: 20px; gap: 20px; }
+.outputs-lsc .out-card { gap: 12px; padding: 20px 24px; }
+.outputs-lsc .out-card-head { gap: 12px; flex-shrink: 0; }
+.outputs-lsc .out-card-titles h2 { font-size: 24px; }
+.outputs-lsc .out-card-sub { font-size: 17px; }
+.outputs-lsc .out-fields { gap: 3px; flex-shrink: 0; }
+.outputs-lsc .out-field { min-height: 65px; grid-template-columns: minmax(0, 1fr) 240px; padding: 0 12px; column-gap: 12px; }
+.outputs-lsc .out-field-label { font-size: 20px; }
+.outputs-lsc .out-field-hint { font-size: 15px; line-height: 1.15; }
+.outputs-lsc .out-input { width: 100%; height: 46px; font-size: 21px; }
+.outputs-lsc .out-field .ui-btn { min-height: 46px; height: 46px; padding: 0 10px; }
+.outputs-lsc .out-conn { padding: 10px 12px; gap: 10px; flex-shrink: 0; }
+.outputs-lsc .out-conn-title { font-size: 20px; }
+.outputs-lsc .out-conn .out-card-sub { font-size: 16px; line-height: 1.15; }
+.outputs-lsc .out-buttons { flex-shrink: 0; margin-top: auto; gap: 10px; }
+.outputs-lsc .out-buttons .ui-btn { height: 50px; min-height: 50px; padding: 0 10px; font-size: 19px; }
+.outputs-lsc .lsc-test-row { grid-template-columns: minmax(0, 1fr); }
+.outputs-lsc .lsc-gains { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; flex-shrink: 0; }
+.outputs-lsc .lsc-gains .out-field { display: flex; flex-direction: column; min-height: 0; padding: 6px 8px; gap: 3px; }
+.outputs-lsc .lsc-gains .out-field-text { gap: 2px; }
+.outputs-lsc .lsc-gains .out-field-hint { display: none; }
+.outputs-lsc .lsc-gains .out-input { text-align: center; }

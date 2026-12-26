@@ -50,6 +50,17 @@ namespace Service
                 LscTuyaOutput.RecoveredInterval(1000,250,4,2000) == 500 &&
                 LscTuyaOutput.RecoveredInterval(500,250,4,2000) == 250 &&
                 LscTuyaOutput.RecoveredInterval(250,250,4,2000) == 250, "LSC bounded recovery 2000 to 250 ms");
+            Check(LscTuyaOutput.TransportCooldownMs(1) == 8000 &&
+                LscTuyaOutput.TransportCooldownMs(2) == 16000 &&
+                LscTuyaOutput.TransportCooldownMs(3) == 30000 &&
+                LscTuyaOutput.TransportCooldownMs(100) == 30000, "LSC bounded cooldown after repeated TCP loss");
+            Check(LscTuyaOutput.TransportRecoveryInterval(1) == 500 &&
+                LscTuyaOutput.TransportRecoveryInterval(3) == 750, "LSC adaptive recovery interval");
+            var weighted = new byte[] {0,255,0, 100,100,100};
+            LscTuyaOutput.AverageGroupColors(weighted, new[] {new[] {0,1}, null});
+            Check(weighted[1] > 178 && weighted[0] < 50 && weighted[1] == weighted[4], "LSC chroma weighting retains dominant green");
+            Check(LscTuyaOutput.ScaleBrightness(500, .8, 150) == 600 && LscTuyaOutput.ScaleBrightness(1000, 1, 200) == 1000 && LscTuyaOutput.ScaleBrightness(500, 1, 0) == 0, "LSC side gain clamps LED brightness");
+            LscGainsConfigTest();
             // Grouping geometry: partition every actual segment once, even reversed/offset.
             foreach (int mode in new[] {3,6})
             {
@@ -131,6 +142,7 @@ namespace Service
             }
             listener.Stop();
             LscGroupedRuntimeTest();
+            LscGroupedReconnectTest();
         }
 
         private static void LscGroupedRuntimeTest()
@@ -173,6 +185,58 @@ namespace Service
                 Check(d.GetProperty("effectiveGroups").GetInt32() == 20 && d.GetProperty("intervalMs").GetInt32() >= 250 &&
                     d.GetProperty("actualIntervalMs").GetInt64() >= 220 && d.GetProperty("writeMs").GetInt64() >= 0 &&
                     d.GetProperty("frameAgeMs").GetInt64() >= 0, "LSC status exposes actual fallback and measured timing");
+                if (server.IsFaulted) Console.WriteLine(server.Exception?.GetBaseException().Message);
+            }
+            listener.Stop();
+        }
+
+        private static void LscGainsConfigTest()
+        {
+            var dir = TempDir();
+            string saved = Path.Combine(dir, "outputs.json");
+            string packagePath = RepoPath("tv/service/res/ambilight.json");
+            const string input = "{\"esp32\":{\"enabled\":false},\"hyperhdr\":{\"enabled\":false,\"host\":\"\",\"port\":19400},\"lscTuya\":{\"enabled\":true,\"host\":\"192.0.2.1\",\"deviceId\":\"synthetic\",\"localKey\":\"0123456789abcdef\",\"gainLeft\":135,\"gainTop\":80,\"gainRight\":160}}";
+            var err = OutputConfig.ParseCommand(input, null, out var cfg);
+            Check(err == null && cfg.LscTuya.GainForSide(2) == 160, "LSC gains command parses");
+            cfg.Save(saved);
+            using var oldShape = JsonDocument.Parse(File.ReadAllText(saved));
+            Check(!oldShape.RootElement.GetProperty("lscTuya").TryGetProperty("gainLeft", out _) && oldShape.RootElement.GetProperty("lscTuya").GetProperty("localKey").GetString() == "0123456789abcdef", "LSC saved credentials remain 1.6.4 compatible");
+            var loaded = OutputConfig.LoadEffective(packagePath, saved);
+            Check(loaded.LscTuya.GainLeft == 135 && loaded.LscTuya.GainTop == 80 && loaded.LscTuya.GainRight == 160 && loaded.LscTuya.Enabled, "LSC sidecar persistence");
+            File.WriteAllText(saved + ".lsc-gains.json", "{\"gainLeft\":999}");
+            loaded = OutputConfig.LoadEffective(packagePath, saved);
+            Check(loaded.LscTuya.GainLeft == 100 && loaded.LscTuya.LocalKey == "0123456789abcdef" && loaded.LscTuya.Enabled, "LSC corrupt sidecar leaves key and connection intact");
+            Check(OutputConfig.ParseCommand(input.Replace("135", "201"), null, out _) != null, "LSC rejects out-of-range gain");
+        }
+
+        private static void LscGroupedReconnectTest()
+        {
+            var key = Encoding.ASCII.GetBytes("0123456789abcdef");
+            var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            var server = Task.Run(() => {
+                using (var first = listener.AcceptTcpClient())
+                {
+                    first.ReceiveTimeout = 5000;
+                    var stream = first.GetStream(); var session = LscMockHandshake(stream, key);
+                    if (LscMockReadDps(stream, session).bytes.Length <= 13) throw new IOException("expected group before TCP loss");
+                }
+                using (var second = listener.AcceptTcpClient())
+                {
+                    second.ReceiveTimeout = 5000;
+                    var stream = second.GetStream(); var session = LscMockHandshake(stream, key);
+                    var a = LscMockReadDps(stream, session); long at = Environment.TickCount64;
+                    var b = LscMockReadDps(stream, session);
+                    if (a.bytes.Length <= 13 || b.bytes.Length <= 13 || Environment.TickCount64 - at < 480)
+                        throw new IOException("grouped reconnect did not keep groups and cooldown");
+                }
+            });
+            var settings = new LscTuyaSettings { Enabled = true, Host = "127.0.0.1", Port = port, DeviceId = "synthetic", LocalKey = "0123456789abcdef", Segments = 20, SmoothingMs = 0, MaxFps = 5 };
+            using (var output = new LscTuyaOutput(settings, (_, _) => {}))
+            {
+                output.Start(); long end = Environment.TickCount64 + 15000;
+                while (!server.IsCompleted && Environment.TickCount64 < end) { output.Offer(SolidEdge(0,255,0)); Thread.Sleep(25); }
+                Check(server.Status == TaskStatus.RanToCompletion, "LSC TCP reconnect retains grouped mode and 500 ms cooldown");
                 if (server.IsFaulted) Console.WriteLine(server.Exception?.GetBaseException().Message);
             }
             listener.Stop();

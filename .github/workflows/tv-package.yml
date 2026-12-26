@@ -77,6 +77,21 @@ jobs:
       - name: Build the package
         run: tv/scripts/make_package.sh tv/release
 
+      - name: Ensure 1.6.6 binaries are built from the requested sources
+        if: github.ref == 'refs/heads/test-lsc-1.6.6'
+        run: |
+          python3 - <<'PYTEST'
+          import pathlib, zipfile, xml.etree.ElementTree as ET
+          packages = list(pathlib.Path("tv/release").glob("*.wgt"))
+          assert len(packages) == 1, packages
+          with zipfile.ZipFile(packages[0]) as z:
+              assert z.testzip() is None
+              assert ET.fromstring(z.read("config.xml")).attrib["version"] == "1.6.6"
+              assert ET.fromstring(z.read("tizen-manifest.xml")).attrib["version"] == "1.6.6"
+              assert b"_transportFailureStreak" in z.read("bin/Service.dll")
+              assert b"gainLeft" in z.read("res/wgt/assets/app.js")
+          PYTEST
+
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.capture-backend == 'auto' && 'tv-package' || format('tv-package-{0}', inputs.capture-backend) }}

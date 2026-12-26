@@ -51,13 +51,14 @@ describe('requests', () => {
     const data = buildSetOutputsRequest({
       esp32: { enabled: false },
       hyperhdr: { enabled: false, host: '', port: 19400 },
-      lscTuya: { enabled: true, host: '192.0.2.1', port: 6668, localKey: key, hasLocalKey: true },
+      lscTuya: { enabled: true, host: '192.0.2.1', port: 6668, localKey: key, hasLocalKey: true, gainLeft: 130, gainTop: 80, gainRight: 150 },
     })
     const raw = data.find(item => item.key === 'outputs')?.value
     assert(typeof raw === 'string')
     const payload = JSON.parse(raw)
     assert.equal(payload.lscTuya.localKey, key)
     assert.equal('hasLocalKey' in payload.lscTuya, false)
+    assert.deepEqual([payload.lscTuya.gainLeft, payload.lscTuya.gainTop, payload.lscTuya.gainRight], [130, 80, 150])
   })
 
   it('rejects unknown commands from untyped callers', () => {

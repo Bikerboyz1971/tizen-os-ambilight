@@ -899,6 +899,24 @@ export interface LscTuyaOutputSettings {
   saturation?: number
   /**
    * @minimum 0
+   * @maximum 200
+   * @default 100
+   */
+  gainLeft?: number
+  /**
+   * @minimum 0
+   * @maximum 200
+   * @default 100
+   */
+  gainTop?: number
+  /**
+   * @minimum 0
+   * @maximum 200
+   * @default 100
+   */
+  gainRight?: number
+  /**
+   * @minimum 0
    * @maximum 1000
    * @default 180
    */

@@ -59,6 +59,9 @@ namespace Service
         private long _nextConnectTicks;
         private int _backoffMs = 1000;
         private int _consecutive914;
+        private long _transportCooldownUntil;
+        private int _transportFailureStreak;
+        private readonly int[] _sideByPhysicalZone;
         private int _dynamicMinIntervalMs;
         private int _stableCommands;
         private long _lastThrottleAt;
@@ -77,6 +80,21 @@ namespace Service
         private int[] _waitingCycles;
         private long _sessionReadyAt;
         private int TargetIntervalMs => Math.Max(SafeControlIntervalMs, 500 / Math.Max(1, _settings.MaxFps));
+        private int RecoveryTarget(long now) => now < _transportCooldownUntil ? Math.Max(500, TargetIntervalMs) : TargetIntervalMs;
+
+        // A single transport loss needs a brief recovery, not a minute-long penalty.
+        // Repeated losses lengthen the cooldown; normal mode remains 250 ms.
+        internal static int TransportCooldownMs(int failures) => failures <= 1 ? 8000 : failures == 2 ? 16000 : 30000;
+        internal static int TransportRecoveryInterval(int failures) => failures <= 2 ? 500 : 750;
+        private void RegisterTransportFailure()
+        {
+            _transportFailureStreak = Math.Min(3, _transportFailureStreak + 1);
+            long now = Environment.TickCount64;
+            _transportCooldownUntil = now + TransportCooldownMs(_transportFailureStreak);
+            _dynamicMinIntervalMs = Math.Max(TransportRecoveryInterval(_transportFailureStreak), _dynamicMinIntervalMs);
+            _lastThrottleAt = now;
+            _stableCommands = 0;
+        }
 
         private long _framesSent;
         private long _commandsSent;
@@ -92,6 +110,8 @@ namespace Service
             _log = log;
             _dynamicMinIntervalMs = TargetIntervalMs;
             int zones = Math.Clamp(settings.Segments, 1, 20);
+            _sideByPhysicalZone = new int[zones];
+            for (int z = 0; z < zones; z++) _sideByPhysicalZone[PhysicalZoneIndex(z, zones, settings.Clockwise, settings.StartOffset)] = ThreeSidePosition(z, zones).side;
             _preciseGroups = BuildZoneGroups(zones, settings.Clockwise, settings.StartOffset, 0);
             // 5/6 are explicit mode selections in the pre-existing maxFps field.
             // Legacy values, including 2 and 4, still mean precise. No config migration.
@@ -186,7 +206,7 @@ namespace Service
                     {
                         CloseSocket();
                         _backoffMs = 1000;
-                        _dynamicMinIntervalMs = TargetIntervalMs;
+                        _dynamicMinIntervalMs = RecoveryTarget(Environment.TickCount64);
                         _lastThrottleAt = Environment.TickCount64;
                         _stableCommands = 0;
                     }
@@ -217,11 +237,13 @@ namespace Service
                     if (!_sessionReady) continue;
 
                     long now = Environment.TickCount64;
-                    if (now - _sessionReadyAt >= 10000) _backoffMs = 1000;
+                    if (now - _sessionReadyAt >= 10000) { _backoffMs = 1000; Volatile.Write(ref _consecutive914, 0); }
+                    if (now - _sessionReadyAt >= 30000) _transportFailureStreak = 0;
                     if (now - lastHeartbeatAt >= HeartbeatIntervalMs)
                     {
                         SendFrame(_sessionKey, Tuya35Protocol.CmdHeartbeat, ReadOnlySpan<byte>.Empty);
-                        lastHeartbeatAt = now;
+                        lastHeartbeatAt = Environment.TickCount64;
+                        now = lastHeartbeatAt;
                     }
 
                     long testUntil = Interlocked.Read(ref _testColorsUntilTicks);
@@ -244,6 +266,9 @@ namespace Service
                     if (frame == null) continue;
 
                     EnsurePower();
+                    // Power-on can wait for pacing; never render an older queued frame if a newer one arrived.
+                    frame = Interlocked.Exchange(ref _pendingFrame, null) ?? frame;
+                    if (Environment.TickCount64 - frame.CreatedAtTicks > 1500) { Interlocked.Increment(ref _framesDropped); continue; }
                     ProcessAndSendFrame(frame, lastCycleAt == 0 ? 140 : (int)Math.Min(elapsed, 1000));
                     lastCycleAt = Environment.TickCount64;
                 }
@@ -279,11 +304,19 @@ namespace Service
                 ReceiveTimeout = HandshakeTimeoutMs
             };
 
+            // Optional TCP keepalive; no assumption that firmware ACKs every DPS.
+            try { sock.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true); } catch (SocketException) { }
+            catch (NotSupportedException) { }
             try
             {
                 var connectTask = sock.ConnectAsync(_settings.Host, _settings.Port);
                 if (!connectTask.Wait(ConnectTimeoutMs))
                     throw new TimeoutException(Invariant($"Connexion TCP vers {Endpoint} > {ConnectTimeoutMs} ms"));
+            }
+            catch (AggregateException ex) when (ex.InnerException is SocketException)
+            {
+                sock.Dispose();
+                throw ex.InnerException;
             }
             catch
             {
@@ -314,6 +347,7 @@ namespace Service
                     Handle914Lockout(errMsg ?? "Cle locale rejetee par le boitier (914).");
                     return;
                 }
+                if (errCode == Tuya35Protocol.ErrOffline) throw new TimeoutException(errMsg ?? "Handshake Tuya timeout");
                 if (errCode == Tuya35Protocol.ErrPayload)
                     Interlocked.Increment(ref _err904);
                 throw new InvalidOperationException(errMsg ?? "Pas de reponse 0x04 lors de la negociation Tuya 3.5 (904).");
@@ -348,7 +382,6 @@ namespace Service
             _lastDpsSequence = 0;
             Interlocked.Exchange(ref _actualIntervalMs, -1);
             Interlocked.Exchange(ref _replyMs, -1);
-            Volatile.Write(ref _consecutive914, 0);
             _stableCommands = 0;
             _lastSentRgb = null;
             _smoothRgb = null;
@@ -370,7 +403,8 @@ namespace Service
 
         private void Handle914Lockout(string message)
         {
-            DisableGroupedAfterError();
+            // An authentication/session error is not proof of an invalid grouped payload.
+            RegisterTransportFailure();
             CloseSocket();
             Interlocked.Increment(ref _sendErrors);
             _lastError = message;
@@ -402,8 +436,13 @@ namespace Service
 
                 int tau = sceneCut ? Math.Min(40, _settings.SmoothingMs) : _settings.SmoothingMs;
                 double alpha = tau <= 0 ? 1.0 : (1.0 - Math.Exp(-dtMs / (double)tau));
-                for (int i = 0; i < targetRgb.Length; i++)
-                    _smoothRgb[i] += (targetRgb[i] - _smoothRgb[i]) * alpha;
+                for (int i = 0; i < targetRgb.Length; i += 3)
+                {
+                    double delta = Math.Max(Math.Abs(targetRgb[i] - _smoothRgb[i]), Math.Max(Math.Abs(targetRgb[i+1] - _smoothRgb[i+1]), Math.Abs(targetRgb[i+2] - _smoothRgb[i+2])));
+                    // Detect hue changes at similar luminance as well as dark/light scene cuts.
+                    double a = delta >= 96 ? 1.0 : alpha;
+                    for (int c = 0; c < 3; c++) _smoothRgb[i+c] += (targetRgb[i+c] - _smoothRgb[i+c]) * a;
+                }
             }
 
             if (_lastSentRgb == null || _lastSentRgb.Length != zones * 3)
@@ -472,7 +511,7 @@ namespace Service
         {
             _stableCommands = Math.Min(16, _stableCommands + 1);
             long now = Environment.TickCount64;
-            int next = RecoveredInterval(_dynamicMinIntervalMs, TargetIntervalMs, _stableCommands, now - _lastThrottleAt);
+            int next = RecoveredInterval(_dynamicMinIntervalMs, RecoveryTarget(now), _stableCommands, now - _lastThrottleAt);
             if (next != _dynamicMinIntervalMs)
             {
                 _dynamicMinIntervalMs = next;
@@ -499,7 +538,7 @@ namespace Service
             int zones = Math.Clamp(_settings.Segments, 1, 20);
             long calibrationStart = Environment.TickCount64;
             long nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            int valPermille = Math.Clamp((int)Math.Round(_settings.Brightness * 1000.0), 150, 1000);
+
 
             // Ruban en U: gauche bleu, haut rouge, droite vert.
             int[] sideHues = { 240, 0, 120 };
@@ -511,7 +550,7 @@ namespace Service
                 var members = groups[physicalZone];
                 if (members == null) continue;
                 int side = ThreeSidePosition(z, zones).side;
-                string b64 = SegmentBase64(members, sideHues[side], 1000, valPermille);
+                string b64 = SegmentBase64(members, sideHues[side], 1000, ScaleBrightness(1000, _settings.Brightness, _settings.GainForSide(side)));
                 var dps = new Dictionary<string, object> { [Tuya35Protocol.DpsSegmented] = b64 };
                 byte[] plain = Tuya35Protocol.BuildControlNewPlaintext(dps, nowUnix);
                 SendDpsFrame(plain);
@@ -528,7 +567,7 @@ namespace Service
         {
             var (h, s, v) = Tuya35Protocol.RgbToHsvTuya(r, g, b);
             int sScaled = Math.Clamp((int)Math.Round(s * _settings.Saturation), 0, 1000);
-            int vScaled = Math.Clamp((int)Math.Round(v * _settings.Brightness), 0, 1000);
+            int vScaled = ScaleBrightness(v, _settings.Brightness, _settings.GainForSide(_sideByPhysicalZone[members[0]]));
 
             string b64 = SegmentBase64(members, h, sScaled, vScaled);
             var dps = new Dictionary<string, object>
@@ -544,6 +583,9 @@ namespace Service
             SendFrame(_sessionKey, Tuya35Protocol.CmdControlNew, plain, true);
             Interlocked.Increment(ref _commandsSent);
         }
+
+        internal static int ScaleBrightness(int v, double brightness, int gain)
+            => Math.Clamp((int)Math.Round(v * brightness * gain / 100.0), 0, 1000);
 
         private string SegmentBase64(int[] members, int h, int s, int v)
         {
@@ -566,7 +608,8 @@ namespace Service
 
         private void SendFrame(byte[] key, uint cmd, ReadOnlySpan<byte> plaintext, bool dps = false)
         {
-            if (cmd == Tuya35Protocol.CmdControlNew)
+            bool paced = cmd == Tuya35Protocol.CmdControlNew || cmd == Tuya35Protocol.CmdHeartbeat;
+            if (paced)
             {
                 long delay = _dynamicMinIntervalMs - (Environment.TickCount64 - _lastControlAt);
                 if (delay > 0) _cts.Token.WaitHandle.WaitOne((int)delay);
@@ -583,7 +626,7 @@ namespace Service
                 if (n <= 0) throw new SocketException((int)SocketError.ConnectionReset);
                 sent += n;
             }
-            if (cmd == Tuya35Protocol.CmdControlNew) _lastControlAt = Environment.TickCount64;
+            if (paced) _lastControlAt = Environment.TickCount64;
             if (dps)
             {
                 long now = Environment.TickCount64;
@@ -701,13 +744,19 @@ namespace Service
             foreach (var g in groups)
             {
                 if (g == null || g.Length == 1) continue;
-                for (int c = 0; c < 3; c++)
+                // Modest chroma weighting: a colorful region is less likely to be washed out
+                // by neutral samples, but no isolated sample can receive more than twice the weight.
+                int total = 0;
+                int[] sum = new int[3];
+                foreach (int z in g)
                 {
-                    int sum = 0;
-                    foreach (int z in g) sum += rgb[z * 3 + c];
-                    byte avg = (byte)((sum + g.Length / 2) / g.Length);
-                    foreach (int z in g) rgb[z * 3 + c] = avg;
+                    int r = rgb[z*3], gr = rgb[z*3+1], b = rgb[z*3+2];
+                    int weight = 255 + Math.Max(r, Math.Max(gr,b)) - Math.Min(r, Math.Min(gr,b));
+                    total += weight;
+                    sum[0] += r * weight; sum[1] += gr * weight; sum[2] += b * weight;
                 }
+                foreach (int z in g)
+                    for (int c = 0; c < 3; c++) rgb[z*3+c] = (byte)((sum[c] + total/2) / total);
             }
         }
 
@@ -755,11 +804,11 @@ namespace Service
 
         private void FailAndBackoff(int code, string reason)
         {
-            DisableGroupedAfterError();
+            // TCP loss does not establish a grouped-format rejection. Keep the requested
+            // mode, cool down, and renegotiate on a new socket. Explicit 904 still falls back.
+            if (code == 904) DisableGroupedAfterError();
             CloseSocket();
-            _stableCommands = 0;
-            _dynamicMinIntervalMs = Math.Min(2000, Math.Max(500, _dynamicMinIntervalMs * 2));
-            _lastThrottleAt = Environment.TickCount64;
+            RegisterTransportFailure();
             Interlocked.Increment(ref _sendErrors);
             _lastError = reason;
             int wait = _backoffMs;

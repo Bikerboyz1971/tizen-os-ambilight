@@ -20,7 +20,7 @@ const FEEDBACK_MS = 3500;
 const devSetup = !window.tizen && new URLSearchParams(location.search).get('setup') === '1';
 
 type TabMode = 'lsc' | 'legacy';
-type LscFieldId = 'host' | 'deviceId' | 'localKey' | 'segments' | 'startOffset' | 'brightness' | 'saturation' | 'smoothingMs' | 'maxFps';
+type LscFieldId = 'host' | 'deviceId' | 'localKey' | 'segments' | 'startOffset' | 'brightness' | 'saturation' | 'smoothingMs' | 'maxFps' | 'gainLeft' | 'gainTop' | 'gainRight';
 
 interface LscDraft {
   host: string;
@@ -31,6 +31,9 @@ interface LscDraft {
   startOffset: string;
   brightness: string;
   saturation: string;
+  gainLeft: string;
+  gainTop: string;
+  gainRight: string;
   smoothingMs: string;
   maxFps: string;
   autoActivate: boolean;
@@ -45,6 +48,9 @@ const defaultLscDraft = (s?: LscTuyaOutputSettings): LscDraft => ({
   startOffset: String(s?.startOffset ?? 0),
   brightness: String(Math.round((s?.brightness ?? 0.8) * 100)),
   saturation: String(Math.round((s?.saturation ?? 1.0) * 100)),
+  gainLeft: String(s?.gainLeft ?? 100),
+  gainTop: String(s?.gainTop ?? 100),
+  gainRight: String(s?.gainRight ?? 100),
   smoothingMs: String(s?.smoothingMs ?? 180),
   maxFps: String(s?.maxFps ?? 2),
   autoActivate: s?.autoActivate ?? true,
@@ -108,7 +114,9 @@ export function Outputs(p: ScreenProps) {
     grid.push([{ id: 'lf-deviceId', col: 0 }, { id: 'lf-startOffset', col: 2 }]);
     grid.push([{ id: 'lf-localKey', col: 0 }, { id: 'lf-brightness', col: 2 }]);
     grid.push([{ id: 'lf-maxFps', col: 0 }, { id: 'lf-saturation', col: 2 }]);
-    grid.push([{ id: 'lsc-apply', col: 0 }, { id: 'lsc-test-conn', col: 1 }, { id: 'lsc-test-colors', col: 2 }, { id: 'lf-smoothingMs', col: 3 }]);
+    grid.push([{ id: 'lf-smoothingMs', col: 2 }]);
+    grid.push([{ id: 'lf-gainLeft', col: 1 }, { id: 'lf-gainTop', col: 2 }, { id: 'lf-gainRight', col: 3 }]);
+    grid.push([{ id: 'lsc-apply', col: 0 }, { id: 'lsc-test-conn', col: 1 }, { id: 'lsc-test-colors', col: 2 }]);
   } else {
     grid.push([{ id: 'esp-switch', col: 0 }, { id: 'hdr-switch', col: 2 }]);
     if (espOn) {
@@ -145,6 +153,8 @@ export function Outputs(p: ScreenProps) {
     const sat = parseInt(d.saturation.trim(), 10);
     const sm = parseInt(d.smoothingMs.trim(), 10);
     const mf = parseInt(d.maxFps.trim(), 10);
+    const gains = [d.gainLeft, d.gainTop, d.gainRight].map(v => /^\d+$/.test(v.trim()) ? Number(v) : NaN);
+    if (gains.some(v => !Number.isInteger(v) || v < 0 || v > 200)) return "Intensite par cote : 0 a 200 %.";
 
     if (Number.isNaN(seg) || seg < 1 || seg > 20) return 'Nombre de segments : 1 a 20.';
     if (Number.isNaN(off) || off < 0 || off >= seg) return `Point de depart : 0 a ${seg - 1}.`;
@@ -172,6 +182,9 @@ export function Outputs(p: ScreenProps) {
       startOffset: off,
       brightness: br / 100,
       saturation: sat / 100,
+      gainLeft: gains[0]!,
+      gainTop: gains[1]!,
+      gainRight: gains[2]!,
       smoothingMs: sm,
       maxFps: mf,
       changeThreshold: outputs?.lscTuya?.changeThreshold ?? 10,
@@ -334,7 +347,7 @@ export function Outputs(p: ScreenProps) {
   const connHdr = connectionLine(link, lastReplyAt, Date.now() < testUntil);
 
   return (
-    <main class="main outputs">
+    <main class={`main outputs${tab === 'lsc' ? ' outputs-lsc' : ''}`}>
       <header class="header">
         <div class="header-titles">
           <h1>Outputs · Controleurs</h1>
@@ -434,7 +447,13 @@ export function Outputs(p: ScreenProps) {
                 onInput={(v) => updateLscField('smoothingMs', v)} onEnd={endEditLsc} />
             </div>
 
-            <div class="out-buttons">
+            <div class="lsc-gains" aria-label="Intensite par cote, 100 % neutre">
+              {([['gainLeft', 'Gauche'], ['gainTop', 'Haut'], ['gainRight', 'Droite']] as const).map(([id, label]) =>
+                <Field key={id} id={`lf-${id}`} label={label + ' (%)'} hint="0–200" numeric maxLen={3}
+                  value={lscDraft[id]} focused={f(`lf-${id}`)} editing={editingLsc?.id === id}
+                  onInput={(v) => updateLscField(id, v)} onEnd={endEditLsc} />)}
+            </div>
+            <div class="out-buttons lsc-test-row">
               <Button block focused={f('lsc-test-colors')} icon={<BlinkIcon size={22} />} tabIndex={-1}>
                 Tester couleurs des zones (6 s)
               </Button>
