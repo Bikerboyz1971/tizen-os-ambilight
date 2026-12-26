@@ -70,7 +70,7 @@ namespace Service
                 LscTuyaOutput.TurboInterval(4,true) == 143 && LscTuyaOutput.TurboInterval(99,true) == 143,
                 "LSC Turbo Plus bounded 5.5, 6, 7 cadence");
             Check(LscTuyaOutput.AdvanceTurboPlus(1,true,16,19999,0,long.MaxValue) == 1 &&
-                LscTuyaOutput.AdvanceTurboPlus(1,true,16,20000,0,long.MaxValue) == 2 &&
+                LscTuyaOutput.AdvanceTurboPlus(1,true,16,20000,0,long.MaxValue) == 1 &&
                 LscTuyaOutput.AdvanceTurboPlus(2,true,16,20000,0,long.MaxValue) == 2 &&
                 LscTuyaOutput.AdvanceTurboPlus(2,true,16,20000,4,50) == 3 &&
                 LscTuyaOutput.AdvanceTurboPlus(3,true,16,20000,7,50) == 3 &&
@@ -78,9 +78,9 @@ namespace Service
                 LscTuyaOutput.AdvanceTurboPlus(4,true,16,20000,16,50) == 4 &&
                 LscTuyaOutput.AdvanceTurboPlus(1,false,16,20000,16,50) == 1,
                 "LSC Turbo Plus requires sustained traffic then confirmed feedback");
-            Check(!LscTuyaOutput.RequiresFeedback(2,true) && LscTuyaOutput.RequiresFeedback(3,true) &&
+            Check(LscTuyaOutput.RequiresFeedback(2,true) && LscTuyaOutput.RequiresFeedback(3,true) &&
                 LscTuyaOutput.RequiresFeedback(4,true) && LscTuyaOutput.RequiresFeedback(2,false),
-                "LSC acceleration feedback required only higher stages");
+                "LSC acceleration above 5/s requires correlated feedback");
             Check(LscTuyaOutput.CalibrationEnd(6000,700,true) == 2700 &&
                 LscTuyaOutput.CalibrationEnd(6000,5000,true) == 6000 &&
                 LscTuyaOutput.CalibrationEnd(6000,700,false) == 6000, "LSC short calibration hold is bounded");
@@ -92,6 +92,12 @@ namespace Service
             LscTuyaOutput.AverageGroupColors(weighted, new[] {new[] {0,1}, null});
             Check(weighted[1] > 178 && weighted[0] < 50 && weighted[1] == weighted[4], "LSC chroma weighting retains dominant green");
             Check(LscTuyaOutput.ScaleBrightness(500, .8, 150) == 600 && LscTuyaOutput.ScaleBrightness(1000, 1, 200) == 1000 && LscTuyaOutput.ScaleBrightness(500, 1, 0) == 0, "LSC side gain clamps LED brightness");
+            Check(LscTuyaOutput.BalancedBlue(255,255,255,90) == 230 && LscTuyaOutput.BalancedBlue(0,0,255,80) == 255 &&
+                LscTuyaOutput.BalancedBlue(255,255,255,100) == 255 && LscTuyaOutput.BalancedBlue(0,0,0,70) == 0, "White balance neutral, warm and saturated colors");
+            Check(LscTuyaOutput.AdvanceTurboPlus(0,true,12,6000,8,50) == 1 &&
+                LscTuyaOutput.AdvanceTurboPlus(1,true,16,10000,8,50) == 2 &&
+                LscTuyaOutput.AdvanceTurboPlus(1,true,16,10000,0,long.MaxValue) == 1, "Turbo Plus ramps faster only with feedback");
+            Check(LscTuyaOutput.FeedbackLost(1,true,4,1000,4001) && !LscTuyaOutput.FeedbackLost(1,true,4,0,5000) && LscTuyaOutput.FeedbackLost(2,true,4,1000,4001), "Feedback watchdog distinguishes silent firmware from lost replies");
             LscGainsConfigTest();
             // Grouping geometry: partition every actual segment once, even reversed/offset.
             foreach (int mode in new[] {3,6})
@@ -179,6 +185,7 @@ namespace Service
             LscGroupedReconnectTest(8);
             LscCalibrationResumeTest(7);
             LscCalibrationResumeTest(8);
+            LscCalibrationResumeTest(8, 2);
             LscTurboPlusFeedbackTest();
         }
 
@@ -240,6 +247,10 @@ namespace Service
             Check(!oldShape.RootElement.GetProperty("lscTuya").TryGetProperty("gainLeft", out _) && oldShape.RootElement.GetProperty("lscTuya").GetProperty("localKey").GetString() == "0123456789abcdef", "LSC saved credentials remain 1.6.4 compatible");
             var loaded = OutputConfig.LoadEffective(packagePath, saved);
             Check(loaded.LscTuya.GainLeft == 135 && loaded.LscTuya.GainTop == 80 && loaded.LscTuya.GainRight == 160 && loaded.LscTuya.Enabled, "LSC sidecar persistence");
+            cfg.LscTuya.BlueLeft = 90; cfg.LscTuya.BlueTop = 85; cfg.LscTuya.BlueRight = 105; cfg.Save(saved);
+            loaded = OutputConfig.LoadEffective(packagePath, saved);
+            Check(loaded.LscTuya.BlueLeft == 90 && loaded.LscTuya.BlueTop == 85 && loaded.LscTuya.BlueRight == 105 && loaded.LscTuya.GainLeft == 135, "White balance independent sidecar roundtrip");
+            Check(OutputConfig.ParseCommand(input.Replace("\"gainLeft\":135", "\"blueLeft\":69,\"gainLeft\":135"), null, out _) != null, "White balance rejects out of range values");
             cfg.LscTuya.MaxFps = 7;
             cfg.Save(saved);
             using var turboSaved = JsonDocument.Parse(File.ReadAllText(saved));
@@ -303,7 +314,7 @@ namespace Service
             listener.Stop();
         }
 
-        private static void LscCalibrationResumeTest(int mode)
+        private static void LscCalibrationResumeTest(int mode, int pattern = 0)
         {
             var key = Encoding.ASCII.GetBytes("0123456789abcdef");
             var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
@@ -316,6 +327,8 @@ namespace Service
                     first.ReceiveTimeout = 10000;
                     var stream = first.GetStream(); var session = LscMockHandshake(stream, key);
                     var hues = new HashSet<int>();
+                    var values = new List<int>();
+                    var sats = new List<int>();
                     long prior = 0;
                     for (int i = 0; i < 3; i++)
                     {
@@ -324,8 +337,12 @@ namespace Service
                         if (prior != 0 && at - prior < 220) throw new IOException("calibration faster than safe cadence");
                         prior = at;
                         hues.Add(BinaryPrimitives.ReadUInt16BigEndian(packet.bytes.AsSpan(5,2)));
+                        sats.Add(BinaryPrimitives.ReadUInt16BigEndian(packet.bytes.AsSpan(7,2)));
+                        values.Add(BinaryPrimitives.ReadUInt16BigEndian(packet.bytes.AsSpan(9,2)));
                     }
-                    if (!hues.SetEquals(new[] {0,120,240})) throw new IOException("calibration colors invalid");
+                    if (pattern == 0 && !hues.SetEquals(new[] {0,120,240})) throw new IOException("calibration colors invalid");
+                    if (pattern == 2 && !(values[0] == 0 && values[1] == 800 && values[2] == 0 && sats[1] >= 90 && sats[1] <= 110))
+                        throw new IOException("top-only warm white calibration wrong");
                     while (stream.ReadByte() >= 0) { } // wait for intentional session close
                     if (mode == 8 && Environment.TickCount64 - firstAt > 5000)
                         throw new IOException("Turbo Plus calibration did not resume early");
@@ -343,10 +360,10 @@ namespace Service
                 }
             });
             var settings = new LscTuyaSettings { Enabled = true, Host = "127.0.0.1", Port = port,
-                DeviceId = "synthetic", LocalKey = "0123456789abcdef", Segments = 20, SmoothingMs = 0, MaxFps = mode };
+                DeviceId = "synthetic", LocalKey = "0123456789abcdef", Segments = 20, SmoothingMs = 0, MaxFps = mode, BlueTop = pattern == 2 ? 90 : 100 };
             using (var output = new LscTuyaOutput(settings, (_, _) => {}))
             {
-                output.TriggerTestColors(); output.Start();
+                output.TriggerTestColors(pattern); output.Start();
                 long end = Environment.TickCount64 + 15000;
                 while (!server.IsCompleted && Environment.TickCount64 < end)
                 { output.Offer(SolidEdge(255,255,0)); Thread.Sleep(25); }

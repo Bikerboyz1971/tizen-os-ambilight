@@ -711,10 +711,10 @@ export type ServiceCommandRequest = ServiceSimpleCommandRequest | ServiceSetOutp
  * Commands without arguments. `pause`: stop capture (state `paused`) until `resume`. `resume`:
  * restart capture after `pause`. `rediscover`: probe for controllers now.
  */
-export type ServiceCommand = 'pause' | 'resume' | 'rediscover' | 'lsc-test-connection' | 'lsc-test-colors'
+export type ServiceCommand = 'pause' | 'resume' | 'rediscover' | 'lsc-test-connection' | 'lsc-test-colors' | 'lsc-test-white-left' | 'lsc-test-white-top' | 'lsc-test-white-right' | 'lsc-test-white-all'
 
 /** Every ServiceCommand, in schema order. */
-export const ServiceCommandValues = ['pause', 'resume', 'rediscover', 'lsc-test-connection', 'lsc-test-colors'] as const
+export const ServiceCommandValues = ['pause', 'resume', 'rediscover', 'lsc-test-connection', 'lsc-test-colors', 'lsc-test-white-left', 'lsc-test-white-top', 'lsc-test-white-right', 'lsc-test-white-all'] as const
 
 /** A command without arguments. */
 export interface ServiceSimpleCommandRequest {
@@ -915,6 +915,24 @@ export interface LscTuyaOutputSettings {
    * @default 100
    */
   gainRight?: number
+  /**
+   * @minimum 70
+   * @maximum 110
+   * @default 100
+   */
+  blueLeft?: number
+  /**
+   * @minimum 70
+   * @maximum 110
+   * @default 100
+   */
+  blueTop?: number
+  /**
+   * @minimum 70
+   * @maximum 110
+   * @default 100
+   */
+  blueRight?: number
   /**
    * @minimum 0
    * @maximum 1000

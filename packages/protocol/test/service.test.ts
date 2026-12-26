@@ -38,7 +38,7 @@ describe('requests', () => {
   })
 
   it('builds both LSC test commands', () => {
-    for (const command of ['lsc-test-connection', 'lsc-test-colors'] as const) {
+    for (const command of ['lsc-test-connection', 'lsc-test-colors', 'lsc-test-white-left', 'lsc-test-white-top', 'lsc-test-white-right', 'lsc-test-white-all'] as const) {
       assert.deepEqual(buildCommandRequest(command), [
         { key: 'request', value: 'command' },
         { key: 'command', value: command },
@@ -51,7 +51,7 @@ describe('requests', () => {
     const data = buildSetOutputsRequest({
       esp32: { enabled: false },
       hyperhdr: { enabled: false, host: '', port: 19400 },
-      lscTuya: { enabled: true, host: '192.0.2.1', port: 6668, localKey: key, hasLocalKey: true, gainLeft: 130, gainTop: 80, gainRight: 150 },
+      lscTuya: { enabled: true, host: '192.0.2.1', port: 6668, localKey: key, hasLocalKey: true, gainLeft: 130, gainTop: 80, gainRight: 150, blueLeft: 90, blueTop: 85, blueRight: 105 },
     })
     const raw = data.find(item => item.key === 'outputs')?.value
     assert(typeof raw === 'string')
@@ -59,6 +59,7 @@ describe('requests', () => {
     assert.equal(payload.lscTuya.localKey, key)
     assert.equal('hasLocalKey' in payload.lscTuya, false)
     assert.deepEqual([payload.lscTuya.gainLeft, payload.lscTuya.gainTop, payload.lscTuya.gainRight], [130, 80, 150])
+    assert.deepEqual([payload.lscTuya.blueLeft, payload.lscTuya.blueTop, payload.lscTuya.blueRight], [90,85,105])
   })
 
   it('rejects unknown commands from untyped callers', () => {

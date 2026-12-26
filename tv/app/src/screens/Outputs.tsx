@@ -20,7 +20,7 @@ const FEEDBACK_MS = 3500;
 const devSetup = !window.tizen && new URLSearchParams(location.search).get('setup') === '1';
 
 type TabMode = 'lsc' | 'legacy';
-type LscFieldId = 'host' | 'deviceId' | 'localKey' | 'segments' | 'startOffset' | 'brightness' | 'saturation' | 'smoothingMs' | 'maxFps' | 'gainLeft' | 'gainTop' | 'gainRight';
+type LscFieldId = 'host' | 'deviceId' | 'localKey' | 'segments' | 'startOffset' | 'brightness' | 'saturation' | 'smoothingMs' | 'maxFps' | 'gainLeft' | 'gainTop' | 'gainRight' | 'blueLeft' | 'blueTop' | 'blueRight';
 
 interface LscDraft {
   host: string;
@@ -34,6 +34,9 @@ interface LscDraft {
   gainLeft: string;
   gainTop: string;
   gainRight: string;
+  blueLeft: string;
+  blueTop: string;
+  blueRight: string;
   smoothingMs: string;
   maxFps: string;
   autoActivate: boolean;
@@ -51,10 +54,18 @@ const defaultLscDraft = (s?: LscTuyaOutputSettings): LscDraft => ({
   gainLeft: String(s?.gainLeft ?? 100),
   gainTop: String(s?.gainTop ?? 100),
   gainRight: String(s?.gainRight ?? 100),
+  blueLeft: String(s?.blueLeft ?? 100),
+  blueTop: String(s?.blueTop ?? 100),
+  blueRight: String(s?.blueRight ?? 100),
   smoothingMs: String(s?.smoothingMs ?? 180),
   maxFps: String(s?.maxFps ?? 2),
   autoActivate: s?.autoActivate ?? true,
 });
+
+const CAL_TESTS = [
+  ['RVB 3 cotes', 'lsc-test-colors'], ['Blanc gauche', 'lsc-test-white-left'],
+  ['Blanc haut', 'lsc-test-white-top'], ['Blanc droite', 'lsc-test-white-right'], ['Blanc 3 cotes', 'lsc-test-white-all'],
+] as const;
 
 const HDR_FIELDS: { id: FieldId; label: string; hint: string; numeric?: boolean }[] = [
   { id: 'host', label: 'Host', hint: 'IP or name of the server' },
@@ -80,6 +91,9 @@ export function Outputs(p: ScreenProps) {
   const [error, setError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [testUntil, setTestUntil] = useState(0);
+  const [calTest, setCalTest] = useState(0);
+  const [whiteBalance, setWhiteBalance] = useState(false);
+  const sideFields = whiteBalance ? ([['blueLeft','Gauche'],['blueTop','Haut'],['blueRight','Droite']] as const) : ([['gainLeft','Gauche'],['gainTop','Haut'],['gainRight','Droite']] as const);
   const lastReplyAt = useLastReply(link);
 
   useEffect(() => {
@@ -115,7 +129,9 @@ export function Outputs(p: ScreenProps) {
     grid.push([{ id: 'lf-localKey', col: 0 }, { id: 'lf-brightness', col: 2 }]);
     grid.push([{ id: 'lf-maxFps', col: 0 }, { id: 'lf-saturation', col: 2 }]);
     grid.push([{ id: 'lf-smoothingMs', col: 2 }]);
-    grid.push([{ id: 'lf-gainLeft', col: 1 }, { id: 'lf-gainTop', col: 2 }, { id: 'lf-gainRight', col: 3 }]);
+    grid.push([{ id: 'lsc-balance', col: 2 }]);
+    grid.push(sideFields.map(([id], i) => ({ id: `lf-${id}`, col: i + 1 })));
+    grid.push([{ id: 'lsc-test-kind', col: 2 }]);
     grid.push([{ id: 'lsc-apply', col: 0 }, { id: 'lsc-test-conn', col: 1 }, { id: 'lsc-test-colors', col: 2 }]);
   } else {
     grid.push([{ id: 'esp-switch', col: 0 }, { id: 'hdr-switch', col: 2 }]);
@@ -155,6 +171,8 @@ export function Outputs(p: ScreenProps) {
     const mf = parseInt(d.maxFps.trim(), 10);
     const gains = [d.gainLeft, d.gainTop, d.gainRight].map(v => /^\d+$/.test(v.trim()) ? Number(v) : NaN);
     if (gains.some(v => !Number.isInteger(v) || v < 0 || v > 200)) return "Intensite par cote : 0 a 200 %.";
+    const blues = [d.blueLeft, d.blueTop, d.blueRight].map(v => /^\d+$/.test(v.trim()) ? Number(v) : NaN);
+    if (blues.some(v => !Number.isInteger(v) || v < 70 || v > 110)) return "Balance du bleu : 70 a 110 %.";
 
     if (Number.isNaN(seg) || seg < 1 || seg > 20) return 'Nombre de segments : 1 a 20.';
     if (Number.isNaN(off) || off < 0 || off >= seg) return `Point de depart : 0 a ${seg - 1}.`;
@@ -185,6 +203,7 @@ export function Outputs(p: ScreenProps) {
       gainLeft: gains[0]!,
       gainTop: gains[1]!,
       gainRight: gains[2]!,
+      blueLeft: blues[0]!, blueTop: blues[1]!, blueRight: blues[2]!,
       smoothingMs: sm,
       maxFps: mf,
       changeThreshold: outputs?.lscTuya?.changeThreshold ?? 10,
@@ -205,7 +224,7 @@ export function Outputs(p: ScreenProps) {
     return ok;
   };
 
-  const runLscTest = async (cmd: 'lsc-test-connection' | 'lsc-test-colors', msg: string) => {
+  const runLscTest = async (cmd: 'lsc-test-connection' | (typeof CAL_TESTS)[number][1], msg: string) => {
     if (!lscOn || lscDirty) {
       // Connection tests must never silently turn off saved Auto TV.
       const ok = await applyLsc(true);
@@ -273,7 +292,9 @@ export function Outputs(p: ScreenProps) {
     }
     if (id === 'lsc-apply') { await applyLsc(true); return; }
     if (id === 'lsc-test-conn') { await runLscTest('lsc-test-connection', 'Test de connexion TCP 6668 / session Tuya 3.5…'); return; }
-    if (id === 'lsc-test-colors') { await runLscTest('lsc-test-colors', 'Test 3 cotes (Gauche bleu / Haut rouge / Droite vert)…'); return; }
+    if (id === 'lsc-balance') { setWhiteBalance(v => !v); return; }
+    if (id === 'lsc-test-kind') { setCalTest(v => (v+1)%CAL_TESTS.length); return; }
+    if (id === 'lsc-test-colors') { const test = CAL_TESTS[calTest]!; await runLscTest(test[1], `Test ${test[0]}…`); return; }
     if (id.startsWith('lf-')) {
       const fid = id.slice(3) as LscFieldId;
       setError(null);
@@ -447,12 +468,14 @@ export function Outputs(p: ScreenProps) {
                 onInput={(v) => updateLscField('smoothingMs', v)} onEnd={endEditLsc} />
             </div>
 
-            <div class="lsc-gains" aria-label="Intensite par cote, 100 % neutre">
-              {([['gainLeft', 'Gauche'], ['gainTop', 'Haut'], ['gainRight', 'Droite']] as const).map(([id, label]) =>
-                <Field key={id} id={`lf-${id}`} label={label + ' (%)'} hint="0–200" numeric maxLen={3}
+            <Button focused={f('lsc-balance')} tabIndex={-1}>{whiteBalance ? 'Balance des blancs · Bleu 70–110 %' : 'Intensite par cote · 0–200 %'} (OK)</Button>
+            <div class="lsc-gains" aria-label={whiteBalance ? "Balance bleu, 100 % neutre" : "Intensite par cote, 100 % neutre"}>
+              {sideFields.map(([id, label]) =>
+                <Field key={id} id={`lf-${id}`} label={label + ' (%)'} hint={whiteBalance ? "70–110" : "0–200"} numeric maxLen={3}
                   value={lscDraft[id]} focused={f(`lf-${id}`)} editing={editingLsc?.id === id}
                   onInput={(v) => updateLscField(id, v)} onEnd={endEditLsc} />)}
             </div>
+            <Button focused={f('lsc-test-kind')} tabIndex={-1}>Motif : {CAL_TESTS[calTest]![0]} (OK)</Button>
             <div class="out-buttons lsc-test-row">
               <Button block focused={f('lsc-test-colors')} icon={<BlinkIcon size={22} />} tabIndex={-1}>
                 Tester couleurs des zones ({lscDraft.maxFps === '8' ? 'court' : '6 s'})

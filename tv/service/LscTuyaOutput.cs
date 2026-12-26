@@ -42,6 +42,14 @@ namespace Service
         private EdgeFrame _pendingFrame;
         private int _pendingTestConn;
         private long _testColorsUntilTicks;
+        private int _testPattern; // 0 RGB, 1..3 white side, 4 white all
+        private int _transportRetryUsed;
+        private bool _transportRetryPending;
+        private int _slowReplies;
+        private uint _heartbeatSequence;
+        private bool _heartbeatPending;
+        private bool _heartbeatConfirmed;
+        private int _missedHeartbeats;
 
         private double[] _smoothRgb;
         private byte[] _lastSentRgb;
@@ -89,6 +97,8 @@ namespace Service
         private int _stageReplies;
         private uint _lastConfirmedDpsSequence;
         private long _lastMatchingReplyAt;
+        private const int TurboFrameAgeMs = 450;
+        private int MaxLiveFrameAgeMs => TurboRequested && !_groupFallback ? TurboFrameAgeMs : 1500;
         private bool TurboPlusRequested => _settings.MaxFps == 8;
         private bool TurboRequested => _settings.MaxFps == 7 || TurboPlusRequested;
         private int TargetIntervalMs => TurboRequested && !_turboBlocked
@@ -96,13 +106,15 @@ namespace Service
 
         internal static int TurboInterval(int stage, bool plus = false)
             => stage <= 0 ? 250 : stage == 1 ? 200 : !plus ? 167 : stage == 2 ? 182 : stage == 3 ? 167 : 143;
-        internal static bool RequiresFeedback(int stage, bool plus) => stage >= (plus ? 3 : 2);
+        internal static bool RequiresFeedback(int stage, bool plus) => stage >= 2;
         internal static int AdvanceTurboPlus(int stage, bool eligible, int stable, long quietMs, int confirmedReplies, long replyAgeMs)
         {
-            if (!eligible || stable < 12 || quietMs < 10000) return stage;
+            if (!eligible || stable < 12) return stage;
+            bool feedback = confirmedReplies >= 8 && replyAgeMs <= 1000;
+            if (quietMs < (feedback ? 6000 : 10000)) return stage;
             if (stage == 0) return 1;
-            // Small experimental step above 5/s, only after sustained stable traffic.
-            if (stage == 1) return stable >= 16 && quietMs >= 20000 ? 2 : 1;
+            // No-ACK firmware must not exceed 5/s: physical freezes cannot be detected from writes alone.
+            if (stage == 1) return stable >= 16 && feedback && quietMs >= 10000 ? 2 : 1;
             if (stage == 2) return confirmedReplies >= 4 && replyAgeMs <= 2000 ? 3 : 2;
             if (stage == 3) return confirmedReplies >= 8 && replyAgeMs <= 1000 ? 4 : 3;
             return stage;
@@ -122,6 +134,7 @@ namespace Service
         {
             _turboStage = 0;
             _stageReplies = 0;
+            _slowReplies = 0;
             _lastMatchingReplyAt = 0;
             _lastConfirmedDpsSequence = 0;
             _stableCommands = 0;
@@ -140,8 +153,10 @@ namespace Service
         // Repeated losses lengthen the cooldown; normal mode remains 250 ms.
         internal static int TransportCooldownMs(int failures) => failures <= 1 ? 8000 : failures == 2 ? 16000 : 30000;
         internal static int TransportRecoveryInterval(int failures) => failures <= 2 ? 500 : 750;
-        private void RegisterTransportFailure()
+        private void RegisterTransportFailure(bool recoverable = false)
         {
+            // One automatic retry only, and only after a previously live TCP session.
+            _transportRetryPending = TurboPlusRequested && recoverable && !_turboBlocked && !_groupFallback && _transportRetryUsed == 0;
             BlockTurbo();
             _transportFailureStreak = Math.Min(3, _transportFailureStreak + 1);
             long now = Environment.TickCount64;
@@ -190,11 +205,19 @@ namespace Service
             if (!_settings.AutoActivate)
                 return;
 
-            if (Environment.TickCount64 - frame.CreatedAtTicks <= 1500)
-                Interlocked.Exchange(ref _lastCaptureOfferAt, Environment.TickCount64);
-            var overwritten = Interlocked.Exchange(ref _pendingFrame, frame);
-            if (overwritten != null)
-                Interlocked.Increment(ref _framesDropped);
+            if (Environment.TickCount64 - frame.CreatedAtTicks > MaxLiveFrameAgeMs)
+            { Interlocked.Increment(ref _framesDropped); return; }
+            Interlocked.Exchange(ref _lastCaptureOfferAt, Environment.TickCount64);
+            // Single latest-frame slot, reject late/out-of-order captures.
+            while (true)
+            {
+                var previous = Volatile.Read(ref _pendingFrame);
+                if (previous != null && previous.CreatedAtTicks > frame.CreatedAtTicks)
+                { Interlocked.Increment(ref _framesDropped); return; }
+                if (Interlocked.CompareExchange(ref _pendingFrame, frame, previous) != previous) continue;
+                if (previous != null) Interlocked.Increment(ref _framesDropped);
+                break;
+            }
             Signal();
         }
 
@@ -208,8 +231,9 @@ namespace Service
             Signal();
         }
 
-        public void TriggerTestColors()
+        public void TriggerTestColors(int pattern = 0)
         {
+            Volatile.Write(ref _testPattern, Math.Clamp(pattern, 0, 4));
             Interlocked.Exchange(ref _testColorsUntilTicks, Environment.TickCount64 + 6000);
             Interlocked.Exchange(ref _nextConnectTicks, 0);
             Signal();
@@ -317,6 +341,14 @@ namespace Service
                     if (now - _sessionReadyAt >= 30000) _transportFailureStreak = 0;
                     if (now - lastHeartbeatAt >= HeartbeatIntervalMs)
                     {
+                        if (TurboRequested && _heartbeatConfirmed && _heartbeatPending && ++_missedHeartbeats >= 2)
+                        {
+                            // Reconnect only if a previously responsive heartbeat stops replying.
+                            _turboTopBlocked = true; ResetTurboStage(); _lastSentRgb = null;
+                            CloseSocket(); Interlocked.Exchange(ref _nextConnectTicks, 0);
+                            _log("LscTuyaRecovery", "Two previously supported heartbeats missed; fresh session.");
+                            continue;
+                        }
                         SendFrame(_sessionKey, Tuya35Protocol.CmdHeartbeat, ReadOnlySpan<byte>.Empty);
                         lastHeartbeatAt = Environment.TickCount64;
                         now = lastHeartbeatAt;
@@ -333,7 +365,7 @@ namespace Service
                                 _dynamicMinIntervalMs = Math.Max(200, _dynamicMinIntervalMs);
                             else ResetTurboStage();
                             EnsurePower();
-                            SendCalibrationPattern();
+                            SendCalibrationPattern(testUntil, Volatile.Read(ref _testPattern));
                             bool shortHold = TurboPlusRequested && !_groupFallback && _sessionReady;
                             long end = CalibrationEnd(testUntil, Environment.TickCount64, shortHold);
                             // A concurrent new test or cancellation must not be overwritten.
@@ -372,7 +404,7 @@ namespace Service
                     if (now - _lastControlAt < _dynamicMinIntervalMs) continue;
                     var frame = Interlocked.Exchange(ref _pendingFrame, null);
                     bool blanking = false;
-                    if (frame != null && Environment.TickCount64 - frame.CreatedAtTicks > 1500)
+                    if (frame != null && Environment.TickCount64 - frame.CreatedAtTicks > MaxLiveFrameAgeMs)
                     {
                         Interlocked.Increment(ref _framesDropped);
                         frame = null;
@@ -390,10 +422,10 @@ namespace Service
                     EnsurePower();
                     // Power-on can wait for pacing; never render an older queued frame if a newer one arrived.
                     var fresh = Interlocked.Exchange(ref _pendingFrame, null);
-                    if (fresh != null && Environment.TickCount64 - fresh.CreatedAtTicks <= 1500)
+                    if (fresh != null && Environment.TickCount64 - fresh.CreatedAtTicks <= MaxLiveFrameAgeMs && (blanking || fresh.CreatedAtTicks >= frame.CreatedAtTicks))
                     { frame = fresh; blanking = false; _blankAfterCalibrationRemaining = 0; }
                     if (blanking) _blankAfterCalibrationRemaining--;
-                    if (Environment.TickCount64 - frame.CreatedAtTicks > 1500) { Interlocked.Increment(ref _framesDropped); continue; }
+                    if (Environment.TickCount64 - frame.CreatedAtTicks > MaxLiveFrameAgeMs) { Interlocked.Increment(ref _framesDropped); continue; }
                     ProcessAndSendFrame(frame, lastCycleAt == 0 ? 140 : (int)Math.Min(elapsed, 1000), !blanking);
                     lastCycleAt = Environment.TickCount64;
                 }
@@ -505,9 +537,11 @@ namespace Service
             _lastThrottleAt = _sessionReadyAt;
             _lastDpsAt = 0;
             _lastDpsSequence = 0;
+            _heartbeatSequence = 0; _heartbeatPending = false; _heartbeatConfirmed = false; _missedHeartbeats = 0;
             _lastConfirmedDpsSequence = 0;
             _lastMatchingReplyAt = 0;
             _stageReplies = 0;
+            _slowReplies = 0;
             Interlocked.Exchange(ref _actualIntervalMs, -1);
             Interlocked.Exchange(ref _replyMs, -1);
             _stableCommands = 0;
@@ -549,6 +583,8 @@ namespace Service
             var groups = _groupFallback ? _preciseGroups : _selectedGroups;
             if (groups != _preciseGroups)
                 AverageGroupColors(targetRgb, groups);
+            for (int z = 0; z < zones; z++)
+                targetRgb[z*3+2] = BalancedBlue(targetRgb[z*3],targetRgb[z*3+1],targetRgb[z*3+2],_settings.BlueForSide(_sideByPhysicalZone[z]));
 
             if (_smoothRgb == null || _smoothRgb.Length != targetRgb.Length)
             {
@@ -562,13 +598,14 @@ namespace Service
                 bool sceneCut = Math.Abs(avgLuma - _lastAvgLuma) > 51;
                 _lastAvgLuma = avgLuma;
 
-                int tau = sceneCut ? Math.Min(TurboPlusRequested && !_turboBlocked && !_groupFallback ? 20 : 40, _settings.SmoothingMs) : _settings.SmoothingMs;
+                bool fastScene = TurboRequested && !_turboBlocked && !_groupFallback;
+                int tau = sceneCut ? Math.Min(fastScene ? 10 : 40, _settings.SmoothingMs) : _settings.SmoothingMs;
                 double alpha = tau <= 0 ? 1.0 : (1.0 - Math.Exp(-dtMs / (double)tau));
                 for (int i = 0; i < targetRgb.Length; i += 3)
                 {
                     double delta = Math.Max(Math.Abs(targetRgb[i] - _smoothRgb[i]), Math.Max(Math.Abs(targetRgb[i+1] - _smoothRgb[i+1]), Math.Abs(targetRgb[i+2] - _smoothRgb[i+2])));
                     // Detect hue changes at similar luminance as well as dark/light scene cuts.
-                    double a = delta >= (TurboPlusRequested && !_turboBlocked && !_groupFallback ? 72 : 96) ? 1.0 : alpha;
+                    double a = delta >= (fastScene ? 56 : 96) ? 1.0 : fastScene && delta >= 32 ? Math.Max(alpha, 0.85) : alpha;
                     for (int c = 0; c < 3; c++) _smoothRgb[i+c] += (targetRgb[i+c] - _smoothRgb[i+c]) * a;
                 }
             }
@@ -638,13 +675,30 @@ namespace Service
         internal static int RecoveredInterval(int current, int target, int stable, long quietMs)
             => stable >= 4 && quietMs >= 2000 ? Math.Max(target, current / 2) : current;
 
+        internal static bool FeedbackLost(int stage, bool plus, int stable, long lastReply, long now)
+            => stable >= 4 && (RequiresFeedback(stage, plus) || (stage == 1 && lastReply != 0)) && now - lastReply > 3000;
+
         private void RecoverCadence()
         {
             _stableCommands = Math.Min(16, _stableCommands + 1);
             long now = Environment.TickCount64;
+            if (_transportRetryPending && !_groupFallback && _stableCommands >= 12 && now - _sessionReadyAt >= 30000 && now >= _transportCooldownUntil)
+            {
+                _transportRetryPending = false; _transportRetryUsed++;
+                _turboBlocked = false; _turboTopBlocked = true; // one cautious retry, capped at 5/s
+                ResetTurboStage();
+                _log("LscTuyaTurbo", "Stable TCP recovered; retry up to 5/s once.");
+            }
+            if (TurboPlusRequested && RequiresFeedback(_turboStage, true) && _slowReplies >= 3)
+            {
+                _turboStage--; _slowReplies = 0; _stageReplies = 0; _stableCommands = 0; _lastThrottleAt = now;
+                _dynamicMinIntervalMs = TargetIntervalMs;
+                _log("LscTuyaTurbo", "Slow correlated replies; reduce one stage.");
+                return;
+            }
             // A 6/s session must continue to produce correlated replies. If replies
             // disappear during active writes, reconnect once and keep Turbo at 5/s max.
-            if (RequiresFeedback(_turboStage, TurboPlusRequested) && _stableCommands >= 4 && now - _lastMatchingReplyAt > 3000)
+            if (FeedbackLost(_turboStage, TurboPlusRequested, _stableCommands, _lastMatchingReplyAt, now))
             {
                 _turboTopBlocked = true;
                 ResetTurboStage();
@@ -654,7 +708,7 @@ namespace Service
                 _log("LscTuyaTurbo", "Accelerated feedback lost; renegotiate, maximum 5/s.");
                 return;
             }
-            bool eligible = TurboRequested && !_turboBlocked && !_groupFallback &&
+            bool eligible = TurboRequested && !_turboBlocked && !_groupFallback && _slowReplies == 0 &&
                 now >= _transportCooldownUntil && _dynamicMinIntervalMs == TargetIntervalMs &&
                 !(_turboStage == 1 && _turboTopBlocked);
             long replyAge = _lastMatchingReplyAt == 0 ? long.MaxValue : now - _lastMatchingReplyAt;
@@ -693,7 +747,15 @@ namespace Service
             return best;
         }
 
-        private void SendCalibrationPattern()
+        internal static byte BalancedBlue(byte r, byte g, byte b, int gain)
+        {
+            int max = Math.Max(r, Math.Max(g,b));
+            if (max == 0 || gain == 100) return b;
+            double neutral = Math.Min(r, Math.Min(g,b)) / (double)max;
+            return (byte)Math.Clamp((int)Math.Round(b * (1.0 + (gain-100)/100.0 * neutral)),0,255);
+        }
+
+        private void SendCalibrationPattern(long deadline, int pattern)
         {
             int zones = Math.Clamp(_settings.Segments, 1, 20);
             long calibrationStart = Environment.TickCount64;
@@ -705,12 +767,22 @@ namespace Service
             var groups = _groupFallback ? _preciseGroups : _selectedGroups;
             for (int z = 0; z < zones; z++)
             {
-                if (Environment.TickCount64 >= Interlocked.Read(ref _testColorsUntilTicks)) break;
+                if (Environment.TickCount64 >= deadline || Interlocked.Read(ref _testColorsUntilTicks) != deadline) break;
                 int physicalZone = PhysicalZoneIndex(z, zones, _settings.Clockwise, _settings.StartOffset);
                 var members = groups[physicalZone];
                 if (members == null) continue;
                 int side = ThreeSidePosition(z, zones).side;
-                string b64 = SegmentBase64(members, sideHues[side], 1000, ScaleBrightness(1000, _settings.Brightness, _settings.GainForSide(side)));
+                int h = sideHues[side], s = 1000, v = 1000;
+                if (pattern != 0)
+                {
+                    if (pattern == 4 || pattern == side + 1)
+                    {
+                        (h,s,v) = Tuya35Protocol.RgbToHsvTuya(255,255,BalancedBlue(255,255,255,_settings.BlueForSide(side)));
+                        s = Math.Clamp((int)Math.Round(s * _settings.Saturation),0,1000);
+                    }
+                    else { h = 0; s = 0; v = 0; }
+                }
+                string b64 = SegmentBase64(members, h, s, ScaleBrightness(v, _settings.Brightness, _settings.GainForSide(side)));
                 var dps = new Dictionary<string, object> { [Tuya35Protocol.DpsSegmented] = b64 };
                 byte[] plain = Tuya35Protocol.BuildControlNewPlaintext(dps, nowUnix);
                 SendDpsFrame(plain);
@@ -787,6 +859,7 @@ namespace Service
                 sent += n;
             }
             if (paced) _lastControlAt = Environment.TickCount64;
+            if (cmd == Tuya35Protocol.CmdHeartbeat) { _heartbeatSequence = seq; _heartbeatPending = true; }
             if (dps)
             {
                 long now = Environment.TickCount64;
@@ -856,15 +929,21 @@ namespace Service
                         Interlocked.Increment(ref _err904);
                         ThrottleOnProtocolError(904, Invariant($"Code retour boitier non nul ({rc})."));
                     }
+                    else if (pkt != null && pkt.Command == Tuya35Protocol.CmdHeartbeat && _heartbeatPending && pkt.Sequence == _heartbeatSequence)
+                    {
+                        _heartbeatConfirmed = true; _heartbeatPending = false; _missedHeartbeats = 0;
+                    }
                     else if (pkt != null && pkt.Command == Tuya35Protocol.CmdControlNew &&
                         pkt.Sequence == _lastDpsSequence && _lastDpsSequence != 0)
                     {
                         long receivedAt = Environment.TickCount64;
-                        Interlocked.Exchange(ref _replyMs, Math.Max(0, receivedAt - _lastDpsStartedAt));
+                        long latency = Math.Max(0, receivedAt - _lastDpsStartedAt);
+                        Interlocked.Exchange(ref _replyMs, latency);
                         if (pkt.Sequence != _lastConfirmedDpsSequence)
                         {
                             _lastConfirmedDpsSequence = pkt.Sequence;
                             _lastMatchingReplyAt = receivedAt;
+                            _slowReplies = latency > Math.Max(80, _dynamicMinIntervalMs * 3 / 4) ? Math.Min(3, _slowReplies+1) : 0;
                             _stageReplies = Math.Min(16, _stageReplies + 1);
                         }
                     }
@@ -874,6 +953,7 @@ namespace Service
 
         private void ThrottleOnProtocolError(int code, string detail)
         {
+            _transportRetryPending = false;
             BlockTurbo();
             DisableGroupedAfterError();
             _dynamicMinIntervalMs = Math.Min(2000, Math.Max(500, _dynamicMinIntervalMs * 2));
@@ -977,8 +1057,9 @@ namespace Service
             // TCP loss does not establish a grouped-format rejection. Keep the requested
             // mode, cool down, and renegotiate on a new socket. Explicit 904 still falls back.
             if (code == 904) DisableGroupedAfterError();
+            bool wasLive = _sessionReady && code == 905;
             CloseSocket();
-            RegisterTransportFailure();
+            RegisterTransportFailure(wasLive);
             Interlocked.Increment(ref _sendErrors);
             _lastError = reason;
             int wait = _backoffMs;

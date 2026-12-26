@@ -22,7 +22,11 @@
         "resume",
         "rediscover",
         "lsc-test-connection",
-        "lsc-test-colors"
+        "lsc-test-colors",
+        "lsc-test-white-left",
+        "lsc-test-white-top",
+        "lsc-test-white-right",
+        "lsc-test-white-all"
       ],
       "description": "Commands without arguments. `pause`: stop capture (state `paused`) until `resume`. `resume`: restart capture after `pause`. `rediscover`: probe for controllers now."
     },

@@ -593,7 +593,7 @@ namespace Service
             public OutputConfig LastSet;
             private void Call(string name) { if (Throw != null) throw Throw; Calls.Add(name); }
             public void TestLscConnection() => Call("lsc-test-connection");
-            public void TestLscColors() => Call("lsc-test-colors");
+            public void TestLscColors(int pattern = 0) => Call(new[]{"lsc-test-colors","lsc-test-white-left","lsc-test-white-top","lsc-test-white-right","lsc-test-white-all"}[pattern]);
             public void Pause() => Call("pause");
             public void Resume() => Call("resume");
             public void Rediscover() => Call("rediscover");
@@ -610,7 +610,7 @@ namespace Service
 
         private static void CommandTests()
         {
-            foreach (var name in new[] { "pause", "resume", "rediscover", "lsc-test-connection", "lsc-test-colors" })
+            foreach (var name in new[] { "pause", "resume", "rediscover", "lsc-test-connection", "lsc-test-colors", "lsc-test-white-left", "lsc-test-white-top", "lsc-test-white-right", "lsc-test-white-all" })
             {
                 var t = new FakeTarget();
                 var (ok, error) = Result(ServiceCommands.Execute(name, null, t));

@@ -152,6 +152,9 @@
         "gainLeft": { "type": "integer", "minimum": 0, "maximum": 200, "default": 100 },
         "gainTop": { "type": "integer", "minimum": 0, "maximum": 200, "default": 100 },
         "gainRight": { "type": "integer", "minimum": 0, "maximum": 200, "default": 100 },
+        "blueLeft": { "type": "integer", "minimum": 70, "maximum": 110, "default": 100 },
+        "blueTop": { "type": "integer", "minimum": 70, "maximum": 110, "default": 100 },
+        "blueRight": { "type": "integer", "minimum": 70, "maximum": 110, "default": 100 },
         "smoothingMs": {
           "type": "integer",
           "minimum": 0,

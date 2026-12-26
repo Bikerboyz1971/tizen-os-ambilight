@@ -11,7 +11,7 @@ namespace Service
         void SetOutputs(OutputConfig outputs);
         void SetCaptureDelay(int? delayMs);
         void TestLscConnection();
-        void TestLscColors();
+        void TestLscColors(int pattern = 0);
     }
 
     static class ServiceCommands
@@ -54,6 +54,10 @@ namespace Service
                 case Rediscover: target.Rediscover(); return null;
                 case LscTestConnection: target.TestLscConnection(); return null;
                 case LscTestColors: target.TestLscColors(); return null;
+                case "lsc-test-white-left": target.TestLscColors(1); return null;
+                case "lsc-test-white-top": target.TestLscColors(2); return null;
+                case "lsc-test-white-right": target.TestLscColors(3); return null;
+                case "lsc-test-white-all": target.TestLscColors(4); return null;
                 case SetOutputs:
                 {
                     if (outputs == null) return "set-outputs needs \"outputs\": the output settings as a JSON string";

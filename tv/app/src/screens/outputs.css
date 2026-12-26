@@ -250,3 +250,8 @@
 .outputs-lsc .lsc-gains .out-field-text { gap: 2px; }
 .outputs-lsc .lsc-gains .out-field-hint { display: none; }
 .outputs-lsc .lsc-gains .out-input { text-align: center; }
+
+.outputs-lsc .out-card[aria-labelledby="out-lsc-cal"] { gap: 7px; padding-top: 15px; padding-bottom: 15px; }
+.outputs-lsc .out-card[aria-labelledby="out-lsc-cal"] > .ui-btn { min-height: 36px; height: 36px; font-size: 17px; padding: 0 8px; flex-shrink: 0; }
+.outputs-lsc .out-card[aria-labelledby="out-lsc-cal"] .out-field { min-height: 58px; }
+.outputs-lsc .out-card[aria-labelledby="out-lsc-cal"] .lsc-gains .out-field { min-height: 0; }

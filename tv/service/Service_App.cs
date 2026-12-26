@@ -296,7 +296,7 @@ namespace Service
         void ICommandTarget.Resume() => (_capture ?? throw new InvalidOperationException("capture is not set up")).Restart();
         void ICommandTarget.Rediscover() => (_discovery ?? throw new InvalidOperationException("discovery is not running")).TriggerNow();
         void ICommandTarget.TestLscConnection() => (_lscTuya ?? throw new InvalidOperationException("LSC / Tuya 3.5 n'est pas active")).TriggerTestConnection();
-        void ICommandTarget.TestLscColors() => (_lscTuya ?? throw new InvalidOperationException("LSC / Tuya 3.5 n'est pas active")).TriggerTestColors();
+        void ICommandTarget.TestLscColors(int pattern) => (_lscTuya ?? throw new InvalidOperationException("LSC / Tuya 3.5 n'est pas active")).TriggerTestColors(pattern);
 
         protected override void OnAppControlReceived(AppControlReceivedEventArgs e)
         {

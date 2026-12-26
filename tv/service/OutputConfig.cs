@@ -175,12 +175,15 @@ namespace Service
         {
             SettingsFile.WriteAtomic(path, StatusJson.Build(WriteSaved));
             string gainsPath = path + ".lsc-gains.json";
-            if (LscTuya.GainLeft != 100 || LscTuya.GainTop != 100 || LscTuya.GainRight != 100 || LscTuya.MaxFps == 7 || LscTuya.MaxFps == 8 || File.Exists(gainsPath))
+            if (LscTuya.GainLeft != 100 || LscTuya.GainTop != 100 || LscTuya.GainRight != 100 || LscTuya.MaxFps == 7 || LscTuya.MaxFps == 8 || LscTuya.BlueLeft != 100 || LscTuya.BlueTop != 100 || LscTuya.BlueRight != 100 || File.Exists(gainsPath))
                 SettingsFile.WriteAtomic(gainsPath, StatusJson.Build(w => {
                     w.WriteStartObject();
                     w.WriteNumber("gainLeft", LscTuya.GainLeft);
                     w.WriteNumber("gainTop", LscTuya.GainTop);
                     w.WriteNumber("gainRight", LscTuya.GainRight);
+                    w.WriteNumber("blueLeft", LscTuya.BlueLeft);
+                    w.WriteNumber("blueTop", LscTuya.BlueTop);
+                    w.WriteNumber("blueRight", LscTuya.BlueRight);
                     w.WriteBoolean("turbo", LscTuya.MaxFps == 7 || LscTuya.MaxFps == 8);
                     w.WriteBoolean("turboPlus", LscTuya.MaxFps == 8);
                     w.WriteEndObject();
@@ -199,6 +202,11 @@ namespace Service
                 int right = LscTuyaSettings.ReadGain(doc.RootElement, "gainRight", 100, errors);
                 if (errors.Count != 0) throw new FormatException("invalid side gain");
                 LscTuya.GainLeft = left; LscTuya.GainTop = top; LscTuya.GainRight = right;
+                // Invalid optional white balance must not erase the existing gains or mode.
+                LscTuya.BlueLeft = LscTuyaSettings.ReadBlue(doc.RootElement, "blueLeft", 100, errors);
+                LscTuya.BlueTop = LscTuyaSettings.ReadBlue(doc.RootElement, "blueTop", 100, errors);
+                LscTuya.BlueRight = LscTuyaSettings.ReadBlue(doc.RootElement, "blueRight", 100, errors);
+                if (errors.Count != 0) Warnings.Add("Invalid LSC white balance; affected values reset to neutral");
                 if (LscTuya.MaxFps == 5 && doc.RootElement.TryGetProperty("turbo", out var turbo)
                     && turbo.ValueKind == JsonValueKind.True)
                     LscTuya.MaxFps = doc.RootElement.TryGetProperty("turboPlus", out var plus)
@@ -402,6 +410,10 @@ namespace Service
         public int GainLeft { get; internal set; } = 100;
         public int GainTop { get; internal set; } = 100;
         public int GainRight { get; internal set; } = 100;
+        public int BlueLeft { get; internal set; } = 100;
+        public int BlueTop { get; internal set; } = 100;
+        public int BlueRight { get; internal set; } = 100;
+        public int BlueForSide(int side) => side == 0 ? BlueLeft : side == 1 ? BlueTop : BlueRight;
         public int GainForSide(int side) => side == 0 ? GainLeft : side == 1 ? GainTop : GainRight;
         public int SmoothingMs { get; internal set; } = 180;
         public int MaxFps { get; internal set; } = 2;
@@ -417,6 +429,7 @@ namespace Service
             && Segments == other.Segments && Clockwise == other.Clockwise && StartOffset == other.StartOffset
             && Math.Abs(Brightness - other.Brightness) < 1e-6 && Math.Abs(Saturation - other.Saturation) < 1e-6
             && GainLeft == other.GainLeft && GainTop == other.GainTop && GainRight == other.GainRight
+            && BlueLeft == other.BlueLeft && BlueTop == other.BlueTop && BlueRight == other.BlueRight
             && SmoothingMs == other.SmoothingMs && MaxFps == other.MaxFps
             && ChangeThreshold == other.ChangeThreshold && AutoActivate == other.AutoActivate;
 
@@ -474,7 +487,7 @@ namespace Service
             OutputConfig.OnlyKeys(obj, "lscTuya.", errors,
                 "enabled", "host", "port", "deviceId", "localKey", "hasLocalKey",
                 "segments", "clockwise", "startOffset", "brightness", "saturation",
-                "smoothingMs", "maxFps", "changeThreshold", "autoActivate", "gainLeft", "gainTop", "gainRight");
+                "smoothingMs", "maxFps", "changeThreshold", "autoActivate", "gainLeft", "gainTop", "gainRight", "blueLeft", "blueTop", "blueRight");
 
             s.Enabled = OutputConfig.StrictBool(obj, "enabled", "lscTuya", errors);
 
@@ -523,6 +536,9 @@ namespace Service
             s.GainLeft = ReadGain(obj, "gainLeft", existing?.GainLeft ?? 100, errors);
             s.GainTop = ReadGain(obj, "gainTop", existing?.GainTop ?? 100, errors);
             s.GainRight = ReadGain(obj, "gainRight", existing?.GainRight ?? 100, errors);
+            s.BlueLeft = ReadBlue(obj, "blueLeft", existing?.BlueLeft ?? 100, errors);
+            s.BlueTop = ReadBlue(obj, "blueTop", existing?.BlueTop ?? 100, errors);
+            s.BlueRight = ReadBlue(obj, "blueRight", existing?.BlueRight ?? 100, errors);
             if (s.StartOffset >= s.Segments) errors.Add("lscTuya.startOffset must be less than segments");
             if (s.Enabled)
             {
@@ -540,6 +556,13 @@ namespace Service
             if (!obj.TryGetProperty(name, out var value)) return fallback;
             if (value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out int gain) && gain >= 0 && gain <= 200) return gain;
             errors.Add("lscTuya." + name + " must be 0..200"); return fallback;
+        }
+
+        internal static int ReadBlue(JsonElement obj, string name, int fallback, List<string> errors)
+        {
+            if (!obj.TryGetProperty(name, out var value)) return fallback;
+            if (value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out int gain) && gain >= 70 && gain <= 110) return gain;
+            errors.Add("lscTuya." + name + " must be 70..110"); return fallback;
         }
 
         public void WriteJson(Utf8JsonWriter w, bool includeSecretKey)
@@ -561,6 +584,9 @@ namespace Service
                 w.WriteNumber("gainLeft", GainLeft);
                 w.WriteNumber("gainTop", GainTop);
                 w.WriteNumber("gainRight", GainRight);
+                w.WriteNumber("blueLeft", BlueLeft);
+                w.WriteNumber("blueTop", BlueTop);
+                w.WriteNumber("blueRight", BlueRight);
             }
             w.WriteNumber("smoothingMs", SmoothingMs);
             w.WriteNumber("maxFps", includeSecretKey && (MaxFps == 7 || MaxFps == 8) ? 5 : MaxFps);
