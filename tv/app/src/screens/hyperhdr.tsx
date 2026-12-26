@@ -95,28 +95,30 @@ export function Field(p: FieldProps) {
     }
   };
 
+  // Preact 11 discriminates the input attributes by the literal input type.
+  const inputProps = {
+    ref,
+    id: p.id,
+    class: 'out-input ui-num',
+    inputMode: p.numeric ? 'numeric' as const : 'url' as const,
+    autocomplete: 'off',
+    spellcheck: false,
+    maxLength: p.maxLen ?? (p.numeric ? 5 : 253),
+    value: p.value,
+    tabIndex: -1,
+    'aria-describedby': `${p.id}-hint`,
+    onInput: (e: Event) => p.onInput((e.currentTarget as HTMLInputElement).value),
+    onKeyDown,
+    onBlur: () => { if (p.editing) p.onEnd('commit'); },
+  };
+
   return (
     <div class={`out-field${p.focused ? ' focused' : ''}${p.editing ? ' editing' : ''}`}>
       <div class="out-field-text">
         <label for={p.id} class="out-field-label">{p.label}{p.pending && <span class="out-pending"> · non applique</span>}</label>
         <span id={`${p.id}-hint`} class="out-field-hint">{p.hint}</span>
       </div>
-      <input
-        ref={ref}
-        id={p.id}
-        class="out-input ui-num"
-        type={p.masked ? 'password' : 'text'}
-        inputMode={p.numeric ? 'numeric' : 'url'}
-        autocomplete="off"
-        spellcheck={false}
-        maxLength={p.maxLen ?? (p.numeric ? 5 : 253)}
-        value={p.value}
-        tabIndex={-1}
-        aria-describedby={`${p.id}-hint`}
-        onInput={(e) => p.onInput((e.currentTarget as HTMLInputElement).value)}
-        onKeyDown={onKeyDown}
-        onBlur={() => { if (p.editing) p.onEnd('commit'); }}
-      />
+      {p.masked ? <input {...inputProps} type="password" /> : <input {...inputProps} type="text" />}
     </div>
   );
 }
