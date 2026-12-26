@@ -39,7 +39,27 @@ namespace Service
         private byte[] _rxBuf = new byte[8192];
         private int _rxLen;
 
-        private EdgeFrame _pendingFrame;
+        private sealed class Captured
+        {
+            public readonly EdgeFrame Frame;
+            public readonly long At;
+            public Captured(EdgeFrame frame) { Frame = frame; At = Environment.TickCount64; }
+        }
+        private Captured _pendingFrame;
+        private Captured _currentCapture;
+        private long _lastCaptureOfferAt;
+        private long _lastColorWriteAt;
+        private long _sessionColorWrites;
+        private int _transportStreak;
+        private long _lastTransportErrorAt;
+        private long _lastProtocolErrorAt;
+        private string _phase = "attente";
+        private readonly Queue<uint> _pendingAcks = new Queue<uint>();
+        private int _matchedAcks;
+        private long _lastMatchedAckAt;
+        private const int FreshCaptureMs = 1800;
+        private bool CanBatchTurbo => Turbo && !_groupFallback && _matchedAcks >= 4 &&
+            Environment.TickCount64 - _lastMatchedAckAt <= 3000;
         private int _pendingTestConn;
         private long _testColorsUntilTicks;
 
@@ -108,7 +128,9 @@ namespace Service
             if (!_settings.AutoActivate)
                 return;
 
-            var overwritten = Interlocked.Exchange(ref _pendingFrame, frame);
+            var capture = new Captured(frame);
+            Interlocked.Exchange(ref _lastCaptureOfferAt, capture.At);
+            var overwritten = Interlocked.Exchange(ref _pendingFrame, capture);
             if (overwritten != null)
                 Interlocked.Increment(ref _framesDropped);
             Signal();
@@ -147,7 +169,14 @@ namespace Service
             w.WriteNumber("err904", Volatile.Read(ref _err904));
             w.WriteNumber("err905", Volatile.Read(ref _err905));
             w.WriteNumber("err914", Volatile.Read(ref _err914));
-            w.WriteString("lastError", _groupFallback ? "Repli Precise (commande groupee ou connexion en erreur). " + (_lastError ?? "") : _lastError);
+            w.WriteNumber("intervalMs", Volatile.Read(ref _dynamicMinIntervalMs));
+            w.WriteNumber("sessionColorWrites", Interlocked.Read(ref _sessionColorWrites));
+            long captureAt = Interlocked.Read(ref _lastCaptureOfferAt);
+            long colorAt = Interlocked.Read(ref _lastColorWriteAt);
+            long now = Environment.TickCount64;
+            if (captureAt == 0) w.WriteNull("captureAgeMs"); else w.WriteNumber("captureAgeMs", Math.Max(0, now - captureAt));
+            if (colorAt == 0) w.WriteNull("colorWriteAgeMs"); else w.WriteNumber("colorWriteAgeMs", Math.Max(0, now - colorAt));
+            w.WriteString("lastError", _groupFallback ? "Turbo/Precise : unitaire apres erreur. " + (_lastError ?? "") : _lastError);
             w.WriteEndObject();
         }
 
@@ -167,8 +196,7 @@ namespace Service
                     if (testRequested && !_sessionReady)
                     {
                         CloseSocket();
-                        _backoffMs = 1000;
-                        _dynamicMinIntervalMs = TargetIntervalMs;
+                        // Manual retry does not remove learned transport pacing.
                         _stableCommands = 0;
                     }
 
@@ -194,11 +222,13 @@ namespace Service
                     WaitHandle.WaitAny(waits, 25);
                     if (token.IsCancellationRequested) break;
 
+                    _phase = "lecture RX";
                     DrainIncoming(_socket, _sessionKey);
                     if (!_sessionReady) continue;
 
                     long now = Environment.TickCount64;
-                    if (now - _sessionReadyAt >= 10000) _backoffMs = 1000;
+                    if (now - _sessionReadyAt >= 15000 && Interlocked.Read(ref _sessionColorWrites) >= 8)
+                        _backoffMs = 1000;
                     if (now - lastHeartbeatAt >= HeartbeatIntervalMs)
                     {
                         SendFrame(_sessionKey, Tuya35Protocol.CmdHeartbeat, ReadOnlySpan<byte>.Empty);
@@ -227,33 +257,45 @@ namespace Service
                     if (!_settings.AutoActivate) continue;
                     long elapsed = now - lastCycleAt;
                     if (now - _lastControlAt < _dynamicMinIntervalMs) continue;
-                    var frame = Interlocked.Exchange(ref _pendingFrame, null);
-                    if (frame == null) continue;
+                    var newest = Interlocked.Exchange(ref _pendingFrame, null);
+                    if (newest != null) _currentCapture = newest;
+                    if (_currentCapture == null || now - _currentCapture.At > FreshCaptureMs) continue;
+                    // Re-use only a recent capture if a write was interrupted or a static
+                    // frame still has unsent zones. No FIFO and no stale test colors.
+                    if (newest == null && _lastSentValid != null && _lastSentRgb != null &&
+                        Array.TrueForAll(_lastSentValid, x => x)) continue;
 
+                    _phase = "alimentation";
                     EnsurePower();
-                    if (Turbo)
-                    {
-                        long pause = _dynamicMinIntervalMs - (Environment.TickCount64 - _lastControlAt);
-                        if (pause > 0) token.WaitHandle.WaitOne((int)pause);
-                        token.ThrowIfCancellationRequested();
-                        DrainIncoming(_socket, _sessionKey);
-                        if (!_sessionReady) continue;
-                        frame = Interlocked.Exchange(ref _pendingFrame, null) ?? frame;
-                    }
-                    ProcessAndSendFrame(frame, lastCycleAt == 0 ? 140 : (int)Math.Min(elapsed, 1000));
+                    long pause = _dynamicMinIntervalMs - (Environment.TickCount64 - _lastControlAt);
+                    if (pause > 0) token.WaitHandle.WaitOne((int)pause);
+                    token.ThrowIfCancellationRequested();
+                    DrainIncoming(_socket, _sessionKey);
+                    if (!_sessionReady) continue;
+                    _currentCapture = Interlocked.Exchange(ref _pendingFrame, null) ?? _currentCapture;
+                    if (Environment.TickCount64 - _currentCapture.At > FreshCaptureMs) continue;
+                    _phase = "DPS61";
+                    ProcessAndSendFrame(_currentCapture.Frame, lastCycleAt == 0 ? 140 : (int)Math.Min(elapsed, 1000));
                     lastCycleAt = Environment.TickCount64;
+                }
+                catch (AggregateException ae) when (ae.GetBaseException() is SocketException)
+                {
+                    if (token.IsCancellationRequested) break;
+                    var sex = (SocketException)ae.GetBaseException();
+                    Interlocked.Increment(ref _err905);
+                    FailAndBackoff(905, $"TCP (905) [{_phase}]: {sex.SocketErrorCode}");
                 }
                 catch (SocketException sex)
                 {
                     if (token.IsCancellationRequested) break;
                     Interlocked.Increment(ref _err905);
-                    FailAndBackoff(905, $"Erreur reseau TCP (905): {sex.SocketErrorCode}");
+                    FailAndBackoff(905, $"TCP (905) [{_phase}]: {sex.SocketErrorCode}");
                 }
                 catch (TimeoutException tex)
                 {
                     if (token.IsCancellationRequested) break;
                     Interlocked.Increment(ref _err905);
-                    FailAndBackoff(905, $"Delai expire (905): {tex.Message}");
+                    FailAndBackoff(905, $"Delai (905) [{_phase}]: {tex.Message}");
                 }
                 catch (Exception ex)
                 {
@@ -266,6 +308,7 @@ namespace Service
 
         private void ConnectAndNegotiate()
         {
+            _phase = "connexion";
             _localKeyBytes = Tuya35Crypto.ParseLocalKey(_settings.LocalKey);
 
             var sock = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
@@ -297,6 +340,11 @@ namespace Service
             _rxLen = 0;
             _seq = 0;
             _groupSent = false;
+            _pendingAcks.Clear();
+            _matchedAcks = 0;
+            _lastMatchedAckAt = 0;
+            Interlocked.Exchange(ref _sessionColorWrites, 0);
+            _phase = "negociation";
 
             // Etape 1 : SESS_KEY_NEG_START (0x03) -> 16 octets clientNonce chiffres avec localKey
             byte[] clientNonce = new byte[Tuya35Crypto.NonceSize];
@@ -340,13 +388,18 @@ namespace Service
 
             // Derivation de la cle de session AES-128-GCM
             _sessionKey = Tuya35Crypto.DeriveSessionKeyV35(_localKeyBytes, clientNonce, deviceNonce);
-            _sessionReady = true;
             _sessionReadyAt = Environment.TickCount64;
+            // Do not immediately burst power/control into the finish handshake.
+            _lastControlAt = _sessionReadyAt;
+            _sessionReady = true;
             Volatile.Write(ref _consecutive914, 0);
             _stableCommands = 0;
             _lastSentRgb = null;
             _smoothRgb = null;
-            _lastError = null;
+            // Keep the reason for the last loss until a real color write resumes.
+            _lastSentValid = null;
+            _roundRobinCursor = 0;
+            _phase = "session";
 
             _log("LscTuyaConnected", Invariant($"segments={_settings.Segments} maxFps={_settings.MaxFps}"));
         }
@@ -443,7 +496,7 @@ namespace Service
 
             // Une seule commande par cycle, unitaire ou groupee: 4 cmd/s maximum.
             var item = SelectZone(candidates);
-            var members = Turbo && !_groupFallback ? MatchingZones(item, candidates) : groups[item.zoneIndex];
+            var members = CanBatchTurbo ? MatchingZones(item, candidates, 4) : groups[item.zoneIndex];
             SendZoneDps61(members, item.r, item.g, item.b, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
             // Cache de transmission (pas un ACK). En cas de rejet, tout est invalide.
             foreach (int z in members)
@@ -458,11 +511,21 @@ namespace Service
             Interlocked.Increment(ref _framesSent);
             int before = _err904;
             DrainIncoming(_socket, _sessionKey);
-            if (_sessionReady && _err904 == before && ++_stableCommands >= 16)
+            if (_sessionReady && _err904 == before)
             {
-                _stableCommands = 0;
-                _dynamicMinIntervalMs = Math.Max(TargetIntervalMs, _dynamicMinIntervalMs - 50);
+                Interlocked.Increment(ref _sessionColorWrites);
+                Interlocked.Exchange(ref _lastColorWriteAt, Environment.TickCount64);
                 _lastError = null;
+                long now = Environment.TickCount64;
+                _stableCommands++;
+                if (_stableCommands >= 8 && now - _sessionReadyAt >= 8000 &&
+                    now - Math.Max(_lastTransportErrorAt, _lastProtocolErrorAt) >= (_transportStreak >= 3 ? 30000 : 8000))
+                {
+                    _stableCommands = 0;
+                    _dynamicMinIntervalMs = RecoveryStep(_dynamicMinIntervalMs, TargetIntervalMs);
+                    if (_dynamicMinIntervalMs == TargetIntervalMs)
+                        _transportStreak = 0;
+                }
             }
         }
 
@@ -482,11 +545,11 @@ namespace Service
         // from the latest captured frame, and the original precise mapping is unchanged.
         internal static int[] MatchingZones(
             (int zoneIndex, int delta, byte r, byte g, byte b, int age) item,
-            List<(int zoneIndex, int delta, byte r, byte g, byte b, int age)> candidates)
+            List<(int zoneIndex, int delta, byte r, byte g, byte b, int age)> candidates, int limit = 20)
         {
             var members = new List<int> { item.zoneIndex };
             foreach (var c in candidates)
-                if (c.zoneIndex != item.zoneIndex && c.r == item.r && c.g == item.g && c.b == item.b)
+                if (members.Count < limit && c.zoneIndex != item.zoneIndex && c.r == item.r && c.g == item.g && c.b == item.b)
                     members.Add(c.zoneIndex);
             return members.ToArray();
         }
@@ -532,7 +595,12 @@ namespace Service
                 [Tuya35Protocol.DpsSegmented] = b64
             };
             byte[] plain = Tuya35Protocol.BuildControlNewPlaintext(dps, unixTs);
-            SendFrame(_sessionKey, Tuya35Protocol.CmdControlNew, plain);
+            uint sentSeq = SendFrame(_sessionKey, Tuya35Protocol.CmdControlNew, plain);
+            if (Turbo && members.Length == 1)
+            {
+                _pendingAcks.Enqueue(sentSeq);
+                while (_pendingAcks.Count > 16) _pendingAcks.Dequeue();
+            }
             Interlocked.Increment(ref _commandsSent);
         }
 
@@ -555,7 +623,7 @@ namespace Service
             _log("LscTuyaFallback", "Grouped mode disabled after error; precise mode active.");
         }
 
-        private void SendFrame(byte[] key, uint cmd, ReadOnlySpan<byte> plaintext)
+        private uint SendFrame(byte[] key, uint cmd, ReadOnlySpan<byte> plaintext)
         {
             if (cmd == Tuya35Protocol.CmdControlNew)
             {
@@ -574,6 +642,7 @@ namespace Service
                 sent += n;
             }
             if (cmd == Tuya35Protocol.CmdControlNew) _lastControlAt = Environment.TickCount64;
+            return seq;
         }
 
         private Tuya35Protocol.DecodedPacket WaitHandshakePacket(Socket sock, byte[] key, int timeoutMs, out int errCode, out string errDetail)
@@ -624,6 +693,19 @@ namespace Service
                         // Stop this iteration; do not send on the disposed socket.
                         return;
                     }
+                    else if (pkt?.Command == Tuya35Protocol.CmdControlNew && pkt.ReturnCode == 0 &&
+                        _pendingAcks.Contains(pkt.Sequence))
+                    {
+                        // Remove only this sequence; duplicate or unrelated ACKs cannot accelerate.
+                        int count = _pendingAcks.Count;
+                        for (int i = 0; i < count; i++)
+                        {
+                            uint pending = _pendingAcks.Dequeue();
+                            if (pending != pkt.Sequence) _pendingAcks.Enqueue(pending);
+                        }
+                        _matchedAcks = Math.Min(16, _matchedAcks + 1);
+                        _lastMatchedAckAt = Environment.TickCount64;
+                    }
                     else if (pkt?.ReturnCode is uint rc && rc != 0)
                     {
                         Interlocked.Increment(ref _err904);
@@ -641,7 +723,8 @@ namespace Service
         private void ThrottleOnProtocolError(int code, string detail)
         {
             DisableGroupedAfterError();
-            _dynamicMinIntervalMs = Math.Min(2000, Math.Max(500, _dynamicMinIntervalMs * 2));
+            _dynamicMinIntervalMs = Math.Min(1000, Math.Max(500, _dynamicMinIntervalMs * 2));
+            _lastProtocolErrorAt = Environment.TickCount64;
             _stableCommands = 0;
             _lastSentRgb = null;
             _lastError = Invariant($"Erreur {code}: {detail ?? "charge utile refusee"} (cadence ajustee)");
@@ -730,17 +813,29 @@ namespace Service
             return (byte)(sum / count);
         }
 
+        internal static int RecoveryStep(int current, int target) =>
+            Math.Max(target, current > 750 ? 750 : current > 500 ? 500 : current > 333 ? 333 : target);
+
+        internal static int TransportInterval(int errors) => errors <= 1 ? 500 : errors == 2 ? 750 : 1000;
+
         private void FailAndBackoff(int code, string reason)
         {
             DisableGroupedAfterError();
+            if (Turbo) _groupFallback = true;
             CloseSocket();
             _stableCommands = 0;
-            _dynamicMinIntervalMs = Math.Min(2000, Math.Max(500, _dynamicMinIntervalMs * 2));
+            _transportStreak = Math.Min(10, _transportStreak + 1);
+            _lastTransportErrorAt = Environment.TickCount64;
+            _dynamicMinIntervalMs = Math.Max(_dynamicMinIntervalMs, TransportInterval(_transportStreak));
+            _lastSentRgb = null;
+            _lastSentValid = null;
+            _smoothRgb = null;
+            Interlocked.Exchange(ref _sessionColorWrites, 0);
             Interlocked.Increment(ref _sendErrors);
             _lastError = reason;
-            int wait = _backoffMs;
+            int wait = Math.Max(1500, _backoffMs);
             Interlocked.Exchange(ref _nextConnectTicks, Environment.TickCount64 + wait);
-            _backoffMs = Math.Min(_backoffMs * 2, MaxBackoffMs);
+            _backoffMs = Math.Min(wait * 2, MaxBackoffMs);
             _log("LscTuyaDisconnected", Invariant($"code={code} retryMs={wait}"));
         }
 

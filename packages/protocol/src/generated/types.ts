@@ -1441,6 +1441,22 @@ export interface LscTuyaOutputEnabled {
    * @minimum 0
    */
   err914: number
+  /**
+   * @minimum 0
+   */
+  intervalMs?: number
+  /**
+   * @minimum 0
+   */
+  sessionColorWrites?: number
+  /**
+   * @minimum 0
+   */
+  captureAgeMs?: number | null
+  /**
+   * @minimum 0
+   */
+  colorWriteAgeMs?: number | null
   lastError: string | null
 }
 

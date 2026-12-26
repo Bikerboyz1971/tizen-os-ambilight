@@ -124,6 +124,8 @@ namespace Service
             listener.Stop();
             LscGroupedRuntimeTest();
             LscTurboExactRuntimeTest();
+            LscTurboAckGateTest();
+            LscResetRecoveryTest();
         }
 
         private static void LscTurboExactRuntimeTest()
@@ -148,12 +150,11 @@ namespace Service
                 foreach (int hue in new[] {60,240,120})
                 {
                     var p = LscMockReadDps(stream, session);
-                    if (p.bytes.Length != 32 || p.bytes[11] != 148 ||
+                    if (p.bytes.Length != 13 || p.bytes[11] != 129 ||
                         BinaryPrimitives.ReadUInt16BigEndian(p.bytes.AsSpan(5,2)) != hue)
-                        throw new IOException("Turbo expected 20 exact-color segments and current hue");
-                    var seen = new HashSet<byte>(p.bytes.AsSpan(12).ToArray());
-                    if (seen.Count != 20 || !seen.Contains(1) || !seen.Contains(20))
-                        throw new IOException("Turbo incomplete physical zone coverage");
+                        throw new IOException("Turbo without ACK must send only current individual zone");
+                    if (p.bytes[12] < 1 || p.bytes[12] > 20)
+                        throw new IOException("Turbo invalid physical zone");
                     Interlocked.Increment(ref stage);
                 }
             });
@@ -173,10 +174,125 @@ namespace Service
                     Thread.Sleep(20);
                 }
                 Check(server.Status == TaskStatus.RanToCompletion && tested,
-                    "Turbo wire: yellow -> blue -> green, 20 zones, no ACK, healthy test does not reconnect");
+                    "Turbo wire: yellow -> blue -> green, no ACK -> unitaire, healthy test does not reconnect");
                 if (server.IsFaulted) Console.WriteLine(server.Exception?.GetBaseException().Message);
             }
             listener.Stop();
+        }
+
+        private static void LscTurboAckGateTest()
+        {
+            var key = Encoding.ASCII.GetBytes("0123456789abcdef");
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            var server = Task.Run(() =>
+            {
+                using var client = listener.AcceptTcpClient();
+                client.ReceiveTimeout = 5000;
+                var stream = client.GetStream();
+                var session = LscMockHandshake(stream, key);
+                for (int i = 0; i < 4; i++)
+                {
+                    var p = LscMockReadDps(stream, session);
+                    if (p.bytes.Length != 13) throw new IOException("batch before correlated ACK");
+                    var ack = Tuya35Protocol.EncodeFrameV35(session, p.seq, Tuya35Protocol.CmdControlNew, new byte[4]);
+                    stream.Write(ack, 0, ack.Length);
+                }
+                var group = LscMockReadDps(stream, session);
+                if (group.bytes.Length != 16 || group.bytes[11] != 132)
+                    throw new IOException("expected bounded group after four ACKs");
+                var nack = Tuya35Protocol.EncodeFrameV35(session, group.seq, Tuya35Protocol.CmdControlNew, new byte[]{0,0,0,1});
+                stream.Write(nack, 0, nack.Length);
+                var single = LscMockReadDps(stream, session);
+                if (single.bytes.Length != 13) throw new IOException("expected permanent singleton fallback");
+            });
+            using (var output = new LscTuyaOutput(new LscTuyaSettings {
+                Enabled = true, Host = "127.0.0.1", Port = port, DeviceId = "synthetic",
+                LocalKey = "0123456789abcdef", MaxFps = 7, Segments = 20, SmoothingMs = 0
+            }, (_, _) => {}))
+            {
+                output.Start();
+                long end = Environment.TickCount64 + 12000;
+                while (!server.IsCompleted && Environment.TickCount64 < end)
+                { output.Offer(SolidEdge(255,0,0)); Thread.Sleep(20); }
+                Check(server.Status == TaskStatus.RanToCompletion, "Turbo four correlated ACKs permit max four identical zones; NACK returns to singleton");
+                if (server.IsFaulted) Console.WriteLine(server.Exception?.GetBaseException().Message);
+            }
+            listener.Stop();
+        }
+
+        private static void LscResetRecoveryTest()
+        {
+            Check(LscTuyaOutput.TransportInterval(1) == 500 &&
+                LscTuyaOutput.TransportInterval(2) == 750 &&
+                LscTuyaOutput.TransportInterval(9) == 1000 &&
+                LscTuyaOutput.RecoveryStep(1000,250) == 750 &&
+                LscTuyaOutput.RecoveryStep(750,250) == 500 &&
+                LscTuyaOutput.RecoveryStep(500,250) == 333 &&
+                LscTuyaOutput.RecoveryStep(333,250) == 250, "LSC bounded recovery paliers");
+            var key = Encoding.ASCII.GetBytes("0123456789abcdef");
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            int stage = 0;
+            var accepted = new ManualResetEventSlim(false);
+            var server = Task.Run(() =>
+            {
+                using (var client = listener.AcceptTcpClient())
+                {
+                    client.ReceiveTimeout = 5000;
+                    var stream = client.GetStream();
+                    var session = LscMockHandshake(stream,key);
+                    var p = LscMockReadDps(stream,session);
+                    if (BinaryPrimitives.ReadUInt16BigEndian(p.bytes.AsSpan(5,2)) != 60)
+                        throw new IOException("expected initial yellow");
+                    Volatile.Write(ref stage,1);
+                    client.Client.LingerState = new LingerOption(true,0);
+                }
+                using (var client = listener.AcceptTcpClient())
+                {
+                    client.ReceiveTimeout = 5000;
+                    var stream = client.GetStream();
+                    var session = LscMockHandshake(stream,key);
+                    var p = LscMockReadDps(stream,session);
+                    if (p.bytes.Length != 13 ||
+                        BinaryPrimitives.ReadUInt16BigEndian(p.bytes.AsSpan(5,2)) != 120)
+                        throw new IOException("after reset expected latest green, no grouping");
+                    Volatile.Write(ref stage,2);
+                    // Keep the session open while the UI reads the new session counter.
+                    accepted.Wait(5000);
+                }
+            });
+            using (var output = new LscTuyaOutput(new LscTuyaSettings {
+                Enabled = true, Host = "127.0.0.1", Port = port, DeviceId = "synthetic",
+                LocalKey = "0123456789abcdef", MaxFps = 7, Segments = 20, SmoothingMs = 0
+            }, (_, _) => {}))
+            {
+                output.Start();
+                long end = Environment.TickCount64 + 15000;
+                bool resumed = false;
+                while (!server.IsFaulted && Environment.TickCount64 < end)
+                {
+                    int phase = Volatile.Read(ref stage);
+                    output.Offer(phase == 0 ? SolidEdge(255,255,0) : SolidEdge(0,255,0));
+                    if (phase == 2)
+                    {
+                        using var json = JsonDocument.Parse(StatusJson.Build(output.WriteStatus));
+                        var status = json.RootElement;
+                        if (status.GetProperty("sessionReady").GetBoolean() &&
+                            status.GetProperty("sessionColorWrites").GetInt64() > 0 &&
+                            status.GetProperty("err905").GetInt32() > 0)
+                        { resumed = true; break; }
+                    }
+                    Thread.Sleep(20);
+                }
+                accepted.Set();
+                try { server.Wait(2000); } catch (AggregateException ex) { Console.WriteLine(ex.GetBaseException().Message); }
+                Check(resumed && server.Status == TaskStatus.RanToCompletion, "LSC TCP RST -> new encrypted session -> actually sends latest green and reports session writes");
+            }
+            listener.Stop();
+            accepted.Dispose();
         }
 
         private static void LscGroupedRuntimeTest()

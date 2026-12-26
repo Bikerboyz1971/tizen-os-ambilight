@@ -314,16 +314,16 @@ export function Outputs(p: ScreenProps) {
 
   const f = (id: string) => p.active && current === id;
   const lscActive = lscRuntime && lscRuntime.enabled ? lscRuntime : null;
-  const lscTone = !lscActive ? 'off' : lscActive.sessionReady ? 'ok' : lscActive.lastError ? 'bad' : 'warn';
+  const lscTone = !lscActive ? 'off' : lscActive.sessionReady && (lscActive.sessionColorWrites ?? 1) > 0 ? 'ok' : lscActive.lastError ? 'bad' : 'warn';
   const lscStateTitle = !lscActive
     ? 'Desactive'
     : lscActive.sessionReady
-      ? `Connecte · Session Tuya 3.5 active (${lscActive.endpoint})`
+      ? (lscActive.sessionColorWrites === 0 ? `Session ouverte · reprise couleurs en cours (${lscActive.endpoint})` : `Connecte · Envoi couleurs actif (${lscActive.endpoint})`)
       : lscActive.connected
         ? `Negociation de session 3.5… (${lscActive.endpoint})`
         : `Hors ligne (${lscActive.endpoint})`;
   const lscDiag = lscActive
-    ? `Trames envoyees : ${lscActive.framesSent} · Commandes DPS 61 : ${lscActive.commandsSent} · Ignorees : ${lscActive.framesDropped} · Erreurs 904/905/914 : ${lscActive.err904} / ${lscActive.err905} / ${lscActive.err914}${lscActive.lastError ? ` · ${lscActive.lastError}` : ''}`
+    ? `Trames envoyees : ${lscActive.framesSent} · Commandes DPS 61 : ${lscActive.commandsSent} · Ignorees : ${lscActive.framesDropped} · Erreurs 904/905/914 : ${lscActive.err904} / ${lscActive.err905} / ${lscActive.err914} · Session : ${lscActive.sessionColorWrites ?? '—'} cmd · Cadence : ${lscActive.intervalMs ?? '—'} ms · Capture : ${lscActive.captureAgeMs ?? '—'} ms${lscActive.lastError ? ` · ${lscActive.lastError}` : ''}`
     : 'Saisissez IP, Device ID et Cle locale (stockee uniquement dans le repertoire prive de la TV).';
 
   const esp = status?.esp32;

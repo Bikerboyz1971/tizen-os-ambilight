@@ -643,6 +643,10 @@
           "type": "integer",
           "minimum": 0
         },
+        "intervalMs": {"type": "integer", "minimum": 0},
+        "sessionColorWrites": {"type": "integer", "minimum": 0},
+        "captureAgeMs": {"type": ["integer", "null"], "minimum": 0},
+        "colorWriteAgeMs": {"type": ["integer", "null"], "minimum": 0},
         "lastError": {
           "type": [
             "string",
