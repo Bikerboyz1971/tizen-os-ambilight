@@ -89,11 +89,26 @@ namespace Service
         private int _stageReplies;
         private uint _lastConfirmedDpsSequence;
         private long _lastMatchingReplyAt;
-        private bool TurboRequested => _settings.MaxFps == 7;
+        private bool TurboPlusRequested => _settings.MaxFps == 8;
+        private bool TurboRequested => _settings.MaxFps == 7 || TurboPlusRequested;
         private int TargetIntervalMs => TurboRequested && !_turboBlocked
-            ? TurboInterval(_turboStage) : Math.Max(SafeControlIntervalMs, 500 / Math.Max(1, _settings.MaxFps));
+            ? TurboInterval(_turboStage, TurboPlusRequested) : Math.Max(SafeControlIntervalMs, 500 / Math.Max(1, _settings.MaxFps));
 
-        internal static int TurboInterval(int stage) => stage <= 0 ? 250 : stage == 1 ? 200 : 167;
+        internal static int TurboInterval(int stage, bool plus = false)
+            => stage <= 0 ? 250 : stage == 1 ? 200 : !plus ? 167 : stage == 2 ? 182 : stage == 3 ? 167 : 143;
+        internal static bool RequiresFeedback(int stage, bool plus) => stage >= (plus ? 3 : 2);
+        internal static int AdvanceTurboPlus(int stage, bool eligible, int stable, long quietMs, int confirmedReplies, long replyAgeMs)
+        {
+            if (!eligible || stable < 12 || quietMs < 10000) return stage;
+            if (stage == 0) return 1;
+            // Small experimental step above 5/s, only after sustained stable traffic.
+            if (stage == 1) return stable >= 16 && quietMs >= 20000 ? 2 : 1;
+            if (stage == 2) return confirmedReplies >= 4 && replyAgeMs <= 2000 ? 3 : 2;
+            if (stage == 3) return confirmedReplies >= 8 && replyAgeMs <= 1000 ? 4 : 3;
+            return stage;
+        }
+        internal static long CalibrationEnd(long originalDeadline, long completedAt, bool shortHold)
+            => shortHold ? Math.Min(originalDeadline, completedAt + 2000) : originalDeadline;
         internal static int AdvanceTurbo(int stage, bool eligible, int stable, long quietMs, int confirmedReplies, long replyAgeMs)
         {
             if (!eligible || stable < 12 || quietMs < 10000) return stage;
@@ -155,7 +170,7 @@ namespace Service
             _preciseGroups = BuildZoneGroups(zones, settings.Clockwise, settings.StartOffset, 0);
             // 5/6/7 are explicit mode selections in the pre-existing maxFps field.
             // Legacy values, including 2 and 4, still mean precise. No config migration.
-            int mode = settings.MaxFps == 5 || settings.MaxFps == 7 ? 3 : settings.MaxFps == 6 ? 6 : 0;
+            int mode = settings.MaxFps == 5 || settings.MaxFps == 7 || settings.MaxFps == 8 ? 3 : settings.MaxFps == 6 ? 6 : 0;
             _selectedGroups = mode == 0 ? _preciseGroups : BuildZoneGroups(zones, settings.Clockwise, settings.StartOffset, mode);
         }
 
@@ -232,8 +247,11 @@ namespace Service
                 detail = "Calibration temporaire. " + (detail ?? "");
             else if (_settings.AutoActivate && now - Interlocked.Read(ref _lastCaptureOfferAt) > 2500)
                 detail = "Attente de nouvelles images TV. " + (detail ?? "");
-            else if (TurboRequested && !_turboBlocked && _dynamicMinIntervalMs == 200)
-                detail = "Turbo 5 cmd/s ; 6 selon reponses LSC. " + (detail ?? "");
+            else if (TurboRequested && !_turboBlocked)
+            {
+                string mode = TurboPlusRequested ? "Turbo+" : "Turbo";
+                detail = Invariant($"{mode} {1000.0 / Math.Max(1, _dynamicMinIntervalMs):0.0} cmd/s max. ") + (detail ?? "");
+            }
             w.WriteString("lastError", detail);
             w.WriteEndObject();
         }
@@ -309,11 +327,19 @@ namespace Service
                     {
                         if (_calibrationSentFor != testUntil)
                         {
-                            // Test pattern is deliberately sent at normal pacing, even in Turbo.
-                            ResetTurboStage();
+                            // Never exceed the already established live cadence; calibration
+                            // is capped at 5/s in Plus, normal pacing in every other mode.
+                            if (TurboPlusRequested && !_turboBlocked)
+                                _dynamicMinIntervalMs = Math.Max(200, _dynamicMinIntervalMs);
+                            else ResetTurboStage();
                             EnsurePower();
                             SendCalibrationPattern();
-                            _calibrationSentFor = testUntil;
+                            bool shortHold = TurboPlusRequested && !_groupFallback && _sessionReady;
+                            long end = CalibrationEnd(testUntil, Environment.TickCount64, shortHold);
+                            // A concurrent new test or cancellation must not be overwritten.
+                            if (Interlocked.CompareExchange(ref _testColorsUntilTicks, end, testUntil) == testUntil)
+                                _calibrationSentFor = end;
+                            else _calibrationSentFor = testUntil;
                             lastCycleAt = now;
                         }
                         continue;
@@ -536,13 +562,13 @@ namespace Service
                 bool sceneCut = Math.Abs(avgLuma - _lastAvgLuma) > 51;
                 _lastAvgLuma = avgLuma;
 
-                int tau = sceneCut ? Math.Min(40, _settings.SmoothingMs) : _settings.SmoothingMs;
+                int tau = sceneCut ? Math.Min(TurboPlusRequested && !_turboBlocked && !_groupFallback ? 20 : 40, _settings.SmoothingMs) : _settings.SmoothingMs;
                 double alpha = tau <= 0 ? 1.0 : (1.0 - Math.Exp(-dtMs / (double)tau));
                 for (int i = 0; i < targetRgb.Length; i += 3)
                 {
                     double delta = Math.Max(Math.Abs(targetRgb[i] - _smoothRgb[i]), Math.Max(Math.Abs(targetRgb[i+1] - _smoothRgb[i+1]), Math.Abs(targetRgb[i+2] - _smoothRgb[i+2])));
                     // Detect hue changes at similar luminance as well as dark/light scene cuts.
-                    double a = delta >= 96 ? 1.0 : alpha;
+                    double a = delta >= (TurboPlusRequested && !_turboBlocked && !_groupFallback ? 72 : 96) ? 1.0 : alpha;
                     for (int c = 0; c < 3; c++) _smoothRgb[i+c] += (targetRgb[i+c] - _smoothRgb[i+c]) * a;
                 }
             }
@@ -570,7 +596,7 @@ namespace Service
                 int db = Math.Abs(b - _lastSentRgb[idx * 3 + 2]);
                 int maxDelta = Math.Max(dr, Math.Max(dg, db));
 
-                if (NeedsRefresh(_lastSentValid[idx], maxDelta, _settings.ChangeThreshold,
+                if (NeedsRefresh(_lastSentValid[idx], maxDelta, TurboPlusRequested && !_turboBlocked && !_groupFallback ? Math.Min(6, _settings.ChangeThreshold) : _settings.ChangeThreshold,
                     Environment.TickCount64 - _lastSentAt[idx], TurboRequested && groups != _preciseGroups))
                 {
                     _waitingCycles[idx] = Math.Min(10000, _waitingCycles[idx] + 1);
@@ -585,7 +611,7 @@ namespace Service
                 return;
             }
 
-            // Une seule commande par cycle, unitaire ou groupee: 4/s normal, Turbo 6/s maximum.
+            // Une seule commande par cycle, unitaire ou groupee: 4/s normal, Turbo+ 7/s maximum (feedback required).
             var item = SelectZone(candidates, groups != _preciseGroups);
             var members = groups[item.zoneIndex];
             SendZoneDps61(members, item.r, item.g, item.b, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
@@ -618,21 +644,23 @@ namespace Service
             long now = Environment.TickCount64;
             // A 6/s session must continue to produce correlated replies. If replies
             // disappear during active writes, reconnect once and keep Turbo at 5/s max.
-            if (_turboStage == 2 && _stableCommands >= 4 && now - _lastMatchingReplyAt > 3000)
+            if (RequiresFeedback(_turboStage, TurboPlusRequested) && _stableCommands >= 4 && now - _lastMatchingReplyAt > 3000)
             {
                 _turboTopBlocked = true;
                 ResetTurboStage();
                 _lastSentRgb = null;
                 CloseSocket();
                 Interlocked.Exchange(ref _nextConnectTicks, 0);
-                _log("LscTuyaTurbo", "6/s feedback lost; renegotiate, maximum 5/s.");
+                _log("LscTuyaTurbo", "Accelerated feedback lost; renegotiate, maximum 5/s.");
                 return;
             }
-            int stage = AdvanceTurbo(_turboStage, TurboRequested && !_turboBlocked && !_groupFallback &&
+            bool eligible = TurboRequested && !_turboBlocked && !_groupFallback &&
                 now >= _transportCooldownUntil && _dynamicMinIntervalMs == TargetIntervalMs &&
-                !(_turboStage == 1 && _turboTopBlocked),
-                _stableCommands, now - _lastThrottleAt, _stageReplies,
-                _lastMatchingReplyAt == 0 ? long.MaxValue : now - _lastMatchingReplyAt);
+                !(_turboStage == 1 && _turboTopBlocked);
+            long replyAge = _lastMatchingReplyAt == 0 ? long.MaxValue : now - _lastMatchingReplyAt;
+            int stage = TurboPlusRequested
+                ? AdvanceTurboPlus(_turboStage, eligible, _stableCommands, now - _lastThrottleAt, _stageReplies, replyAge)
+                : AdvanceTurbo(_turboStage, eligible, _stableCommands, now - _lastThrottleAt, _stageReplies, replyAge);
             if (stage != _turboStage)
             {
                 _turboStage = stage;

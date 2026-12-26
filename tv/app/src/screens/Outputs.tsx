@@ -95,7 +95,7 @@ export function Outputs(p: ScreenProps) {
   }, [feedback]);
 
   const lscOn = !!outputs?.lscTuya?.enabled;
-  const modeName = lscDraft.maxFps === '7' ? 'Turbo · 3' : lscDraft.maxFps === '5' ? 'Rapide · 3' : lscDraft.maxFps === '6' ? 'Equilibre · 6' : 'Precis · 20';
+  const modeName = lscDraft.maxFps === '8' ? 'Turbo+ · 3' : lscDraft.maxFps === '7' ? 'Turbo · 3' : lscDraft.maxFps === '5' ? 'Rapide · 3' : lscDraft.maxFps === '6' ? 'Equilibre · 6' : 'Precis · 20';
   const hasSavedKey = !!outputs?.lscTuya?.hasLocalKey;
   const espOn = !!outputs?.esp32.enabled;
   const hdrOn = !!outputs?.hyperhdr.enabled;
@@ -265,7 +265,7 @@ export function Outputs(p: ScreenProps) {
       return;
     }
     if (id === 'lf-maxFps') {
-      const next = lscDraft.maxFps === '6' ? '5' : lscDraft.maxFps === '5' ? '7' : lscDraft.maxFps === '7' ? '2' : '6';
+      const next = lscDraft.maxFps === '6' ? '5' : lscDraft.maxFps === '5' ? '7' : lscDraft.maxFps === '7' ? '8' : lscDraft.maxFps === '8' ? '2' : '6';
       setLscDraft((c) => ({ ...c, maxFps: next }));
       setLscDirty(true);
       if (lscOn) await applyLsc(true, { maxFps: next });
@@ -391,7 +391,7 @@ export function Outputs(p: ScreenProps) {
               <div class={`out-field${f('lf-maxFps') ? ' focused' : ''}`}>
                 <div class="out-field-text">
                   <span class="out-field-label">Mode de rendu</span>
-                  <span class="out-field-hint">OK : Precis, Equilibre, Rapide, Turbo adaptatif (5, 6 si reponses)</span>
+                  <span class="out-field-hint">OK : Precis, Equilibre, Rapide, Turbo, Turbo+ TEST (5,5 a 7)</span>
                 </div>
                 <Button focused={f('lf-maxFps')} tabIndex={-1}>{modeName}</Button>
               </div>
@@ -455,7 +455,7 @@ export function Outputs(p: ScreenProps) {
             </div>
             <div class="out-buttons lsc-test-row">
               <Button block focused={f('lsc-test-colors')} icon={<BlinkIcon size={22} />} tabIndex={-1}>
-                Tester couleurs des zones (6 s)
+                Tester couleurs des zones ({lscDraft.maxFps === '8' ? 'court' : '6 s'})
               </Button>
             </div>
           </section>

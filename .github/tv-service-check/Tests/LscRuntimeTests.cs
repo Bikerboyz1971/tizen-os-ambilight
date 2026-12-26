@@ -66,6 +66,24 @@ namespace Service
                 LscTuyaOutput.AdvanceTurbo(1,true,12,10000,4,2001) == 1 &&
                 LscTuyaOutput.AdvanceTurbo(1,true,12,10000,4,100) == 2 &&
                 LscTuyaOutput.AdvanceTurbo(2,true,16,60000,12,0) == 2, "LSC Turbo 5/s without ACK, 6/s only with recent correlated replies");
+            Check(LscTuyaOutput.TurboInterval(2,true) == 182 && LscTuyaOutput.TurboInterval(3,true) == 167 &&
+                LscTuyaOutput.TurboInterval(4,true) == 143 && LscTuyaOutput.TurboInterval(99,true) == 143,
+                "LSC Turbo Plus bounded 5.5, 6, 7 cadence");
+            Check(LscTuyaOutput.AdvanceTurboPlus(1,true,16,19999,0,long.MaxValue) == 1 &&
+                LscTuyaOutput.AdvanceTurboPlus(1,true,16,20000,0,long.MaxValue) == 2 &&
+                LscTuyaOutput.AdvanceTurboPlus(2,true,16,20000,0,long.MaxValue) == 2 &&
+                LscTuyaOutput.AdvanceTurboPlus(2,true,16,20000,4,50) == 3 &&
+                LscTuyaOutput.AdvanceTurboPlus(3,true,16,20000,7,50) == 3 &&
+                LscTuyaOutput.AdvanceTurboPlus(3,true,16,20000,8,50) == 4 &&
+                LscTuyaOutput.AdvanceTurboPlus(4,true,16,20000,16,50) == 4 &&
+                LscTuyaOutput.AdvanceTurboPlus(1,false,16,20000,16,50) == 1,
+                "LSC Turbo Plus requires sustained traffic then confirmed feedback");
+            Check(!LscTuyaOutput.RequiresFeedback(2,true) && LscTuyaOutput.RequiresFeedback(3,true) &&
+                LscTuyaOutput.RequiresFeedback(4,true) && LscTuyaOutput.RequiresFeedback(2,false),
+                "LSC acceleration feedback required only higher stages");
+            Check(LscTuyaOutput.CalibrationEnd(6000,700,true) == 2700 &&
+                LscTuyaOutput.CalibrationEnd(6000,5000,true) == 6000 &&
+                LscTuyaOutput.CalibrationEnd(6000,700,false) == 6000, "LSC short calibration hold is bounded");
             Check(LscTuyaOutput.NeedsRefresh(true,0,15,4000,true) &&
                 !LscTuyaOutput.NeedsRefresh(true,0,15,3999,true) &&
                 !LscTuyaOutput.NeedsRefresh(true,0,15,4000,false) &&
@@ -158,7 +176,10 @@ namespace Service
             LscGroupedRuntimeTest();
             LscGroupedReconnectTest(5);
             LscGroupedReconnectTest(7);
-            LscCalibrationResumeTest();
+            LscGroupedReconnectTest(8);
+            LscCalibrationResumeTest(7);
+            LscCalibrationResumeTest(8);
+            LscTurboPlusFeedbackTest();
         }
 
         private static void LscGroupedRuntimeTest()
@@ -227,6 +248,14 @@ namespace Service
             loaded = OutputConfig.LoadEffective(packagePath, saved);
             Check(loaded.LscTuya.MaxFps == 7 && loaded.LscTuya.LocalKey == "0123456789abcdef",
                 "LSC Turbo opt-in survives reload with key");
+            cfg.LscTuya.MaxFps = 8; cfg.Save(saved);
+            using var plusSaved = JsonDocument.Parse(File.ReadAllText(saved));
+            using var plusSidecar = JsonDocument.Parse(File.ReadAllText(saved + ".lsc-gains.json"));
+            Check(plusSaved.RootElement.GetProperty("lscTuya").GetProperty("maxFps").GetInt32() == 5 &&
+                plusSidecar.RootElement.GetProperty("turbo").GetBoolean() &&
+                plusSidecar.RootElement.GetProperty("turboPlus").GetBoolean(), "LSC Plus rollback retains normal Turbo in 1.6.8");
+            loaded = OutputConfig.LoadEffective(packagePath, saved);
+            Check(loaded.LscTuya.MaxFps == 8 && loaded.LscTuya.LocalKey == "0123456789abcdef", "LSC Plus persists key and mode");
             cfg.LscTuya.MaxFps = 5; cfg.Save(saved);
             Check(OutputConfig.LoadEffective(packagePath, saved).LscTuya.MaxFps == 5, "LSC Turbo opt-out persists");
             File.WriteAllText(saved + ".lsc-gains.json", "{\"gainLeft\":999}");
@@ -263,7 +292,7 @@ namespace Service
                 output.Start(); long end = Environment.TickCount64 + 15000;
                 while (!server.IsCompleted && Environment.TickCount64 < end) { output.Offer(SolidEdge(0,255,0)); Thread.Sleep(25); }
                 Check(server.Status == TaskStatus.RanToCompletion, $"LSC mode {mode} TCP reconnect retains grouped mode and 500 ms cooldown");
-                if (mode == 7)
+                if (mode == 7 || mode == 8)
                 {
                     using var status = JsonDocument.Parse(StatusJson.Build(output.WriteStatus));
                     Check(status.RootElement.GetProperty("lastError").GetString().Contains("Turbo suspendu"),
@@ -274,13 +303,14 @@ namespace Service
             listener.Stop();
         }
 
-        private static void LscCalibrationResumeTest()
+        private static void LscCalibrationResumeTest(int mode)
         {
             var key = Encoding.ASCII.GetBytes("0123456789abcdef");
             var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
             int port = ((IPEndPoint)listener.LocalEndpoint).Port;
             var server = Task.Run(() =>
             {
+                long firstAt = Environment.TickCount64;
                 using (var first = listener.AcceptTcpClient())
                 {
                     first.ReceiveTimeout = 10000;
@@ -297,6 +327,8 @@ namespace Service
                     }
                     if (!hues.SetEquals(new[] {0,120,240})) throw new IOException("calibration colors invalid");
                     while (stream.ReadByte() >= 0) { } // wait for intentional session close
+                    if (mode == 8 && Environment.TickCount64 - firstAt > 5000)
+                        throw new IOException("Turbo Plus calibration did not resume early");
                 }
                 using (var second = listener.AcceptTcpClient())
                 {
@@ -311,16 +343,60 @@ namespace Service
                 }
             });
             var settings = new LscTuyaSettings { Enabled = true, Host = "127.0.0.1", Port = port,
-                DeviceId = "synthetic", LocalKey = "0123456789abcdef", Segments = 20, SmoothingMs = 0, MaxFps = 7 };
+                DeviceId = "synthetic", LocalKey = "0123456789abcdef", Segments = 20, SmoothingMs = 0, MaxFps = mode };
             using (var output = new LscTuyaOutput(settings, (_, _) => {}))
             {
                 output.TriggerTestColors(); output.Start();
                 long end = Environment.TickCount64 + 15000;
                 while (!server.IsCompleted && Environment.TickCount64 < end)
                 { output.Offer(SolidEdge(255,255,0)); Thread.Sleep(25); }
-                Check(server.Status == TaskStatus.RanToCompletion, "LSC Turbo resumes all 3 live colors after calibration, on fresh session");
+                Check(server.Status == TaskStatus.RanToCompletion, $"LSC mode {mode} resumes all 3 live colors after calibration, on fresh session");
                 if (server.IsFaulted) Console.WriteLine(server.Exception?.GetBaseException().Message);
             }
+            listener.Stop();
+        }
+
+        private static void LscTurboPlusFeedbackTest()
+        {
+            var key = Encoding.ASCII.GetBytes("0123456789abcdef");
+            var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            using var output = new LscTuyaOutput(new LscTuyaSettings { Enabled = true, Host = "127.0.0.1",
+                Port = port, DeviceId = "synthetic", LocalKey = "0123456789abcdef", Segments = 20,
+                SmoothingMs = 0, MaxFps = 8 }, (_, _) => {});
+            var server = Task.Run(() =>
+            {
+                using var client = listener.AcceptTcpClient();
+                client.ReceiveTimeout = 5000;
+                var stream = client.GetStream(); var session = LscMockHandshake(stream, key);
+                var seen = new HashSet<int>(); long prior = 0;
+                long end = Environment.TickCount64 + 75000;
+                while (Environment.TickCount64 < end)
+                {
+                    var packet = LscMockReadDps(stream, session);
+                    var reply = Tuya35Protocol.EncodeFrameV35(session, packet.seq, Tuya35Protocol.CmdControlNew, new byte[]{0,0,0,0});
+                    stream.Write(reply,0,reply.Length);
+                    using var status = JsonDocument.Parse(StatusJson.Build(output.WriteStatus));
+                    int interval = status.RootElement.GetProperty("intervalMs").GetInt32();
+                    long now = Environment.TickCount64;
+                    if (prior != 0 && now - prior < 125) throw new IOException("Turbo Plus wire pacing below absolute floor");
+                    prior = now; seen.Add(interval);
+                    if (interval == 143 && seen.IsSupersetOf(new[] {250,200,182,167,143})) return;
+                }
+                throw new IOException("Turbo Plus stage sequence did not complete");
+            });
+            output.Start();
+            long until = Environment.TickCount64 + 80000;
+            int n = 0;
+            while (!server.IsCompleted && Environment.TickCount64 < until)
+            {
+                // A changing deterministic color stream, not a stale static frame.
+                n++;
+                output.Offer(SolidEdge((byte)(n*29), (byte)(n*47), (byte)(n*71)));
+                Thread.Sleep(25);
+            }
+            Check(server.Status == TaskStatus.RanToCompletion, "LSC Turbo Plus reaches all five paced stages with correlated mock responses");
+            if (server.IsFaulted) Console.WriteLine(server.Exception?.GetBaseException().Message);
             listener.Stop();
         }
 
