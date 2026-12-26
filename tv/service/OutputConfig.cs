@@ -43,6 +43,9 @@ namespace Service
                 if (error == null)
                 {
                     saved.Warnings.AddRange(package._imageSizeWarnings);
+                    // Old installations could use numeric 7 for precise mode; only
+                    // the explicit sidecar opt-in enables the new Turbo mode.
+                    if (saved.LscTuya.MaxFps == 7) saved.LscTuya.MaxFps = 4;
                     saved.LoadLscGains(savedPath + ".lsc-gains.json");
                     return saved;
                 }
@@ -93,7 +96,10 @@ namespace Service
                     cfg.HyperHdr = HyperHdrSettings.Parse(hyper, cfg.Warnings, cfg._imageSizeWarnings);
 
                 if (root.TryGetProperty("lscTuya", out var lsc))
+                    {
                     cfg.LscTuya = LscTuyaSettings.Parse(lsc, cfg.Warnings);
+                    if (cfg.LscTuya.MaxFps == 7) cfg.LscTuya.MaxFps = 4;
+                }
             }
             return cfg;
         }
@@ -169,12 +175,13 @@ namespace Service
         {
             SettingsFile.WriteAtomic(path, StatusJson.Build(WriteSaved));
             string gainsPath = path + ".lsc-gains.json";
-            if (LscTuya.GainLeft != 100 || LscTuya.GainTop != 100 || LscTuya.GainRight != 100 || File.Exists(gainsPath))
+            if (LscTuya.GainLeft != 100 || LscTuya.GainTop != 100 || LscTuya.GainRight != 100 || LscTuya.MaxFps == 7 || File.Exists(gainsPath))
                 SettingsFile.WriteAtomic(gainsPath, StatusJson.Build(w => {
                     w.WriteStartObject();
                     w.WriteNumber("gainLeft", LscTuya.GainLeft);
                     w.WriteNumber("gainTop", LscTuya.GainTop);
                     w.WriteNumber("gainRight", LscTuya.GainRight);
+                    w.WriteBoolean("turbo", LscTuya.MaxFps == 7);
                     w.WriteEndObject();
                 }));
         }
@@ -191,6 +198,8 @@ namespace Service
                 int right = LscTuyaSettings.ReadGain(doc.RootElement, "gainRight", 100, errors);
                 if (errors.Count != 0) throw new FormatException("invalid side gain");
                 LscTuya.GainLeft = left; LscTuya.GainTop = top; LscTuya.GainRight = right;
+                if (LscTuya.MaxFps == 5 && doc.RootElement.TryGetProperty("turbo", out var turbo)
+                    && turbo.ValueKind == JsonValueKind.True) LscTuya.MaxFps = 7;
             }
             catch (Exception) { Warnings.Add("LSC side gains invalid — using defaults; connection settings preserved"); }
         }
@@ -551,7 +560,7 @@ namespace Service
                 w.WriteNumber("gainRight", GainRight);
             }
             w.WriteNumber("smoothingMs", SmoothingMs);
-            w.WriteNumber("maxFps", MaxFps);
+            w.WriteNumber("maxFps", includeSecretKey && MaxFps == 7 ? 5 : MaxFps);
             w.WriteNumber("changeThreshold", ChangeThreshold);
             w.WriteBoolean("autoActivate", AutoActivate);
             w.WriteEndObject();

@@ -56,6 +56,14 @@ namespace Service
                 LscTuyaOutput.TransportCooldownMs(100) == 30000, "LSC bounded cooldown after repeated TCP loss");
             Check(LscTuyaOutput.TransportRecoveryInterval(1) == 500 &&
                 LscTuyaOutput.TransportRecoveryInterval(3) == 750, "LSC adaptive recovery interval");
+            Check(LscTuyaOutput.TurboInterval(0) == 250 && LscTuyaOutput.TurboInterval(1) == 200 &&
+                LscTuyaOutput.TurboInterval(2) == 167 && LscTuyaOutput.TurboInterval(99) == 167, "LSC Turbo bounded pacing");
+            Check(LscTuyaOutput.AdvanceTurbo(0,true,11,10000) == 0 &&
+                LscTuyaOutput.AdvanceTurbo(0,true,12,9999) == 0 &&
+                LscTuyaOutput.AdvanceTurbo(0,false,16,60000) == 0, "LSC Turbo requires time, writes and no error");
+            Check(LscTuyaOutput.AdvanceTurbo(0,true,12,10000) == 1 &&
+                LscTuyaOutput.AdvanceTurbo(1,true,12,10000) == 2 &&
+                LscTuyaOutput.AdvanceTurbo(2,true,16,60000) == 2, "LSC Turbo increases one stage at a time");
             var weighted = new byte[] {0,255,0, 100,100,100};
             LscTuyaOutput.AverageGroupColors(weighted, new[] {new[] {0,1}, null});
             Check(weighted[1] > 178 && weighted[0] < 50 && weighted[1] == weighted[4], "LSC chroma weighting retains dominant green");
@@ -142,7 +150,8 @@ namespace Service
             }
             listener.Stop();
             LscGroupedRuntimeTest();
-            LscGroupedReconnectTest();
+            LscGroupedReconnectTest(5);
+            LscGroupedReconnectTest(7);
         }
 
         private static void LscGroupedRuntimeTest()
@@ -203,13 +212,23 @@ namespace Service
             Check(!oldShape.RootElement.GetProperty("lscTuya").TryGetProperty("gainLeft", out _) && oldShape.RootElement.GetProperty("lscTuya").GetProperty("localKey").GetString() == "0123456789abcdef", "LSC saved credentials remain 1.6.4 compatible");
             var loaded = OutputConfig.LoadEffective(packagePath, saved);
             Check(loaded.LscTuya.GainLeft == 135 && loaded.LscTuya.GainTop == 80 && loaded.LscTuya.GainRight == 160 && loaded.LscTuya.Enabled, "LSC sidecar persistence");
+            cfg.LscTuya.MaxFps = 7;
+            cfg.Save(saved);
+            using var turboSaved = JsonDocument.Parse(File.ReadAllText(saved));
+            Check(turboSaved.RootElement.GetProperty("lscTuya").GetProperty("maxFps").GetInt32() == 5,
+                "LSC Turbo rollback sees normal Rapide mode");
+            loaded = OutputConfig.LoadEffective(packagePath, saved);
+            Check(loaded.LscTuya.MaxFps == 7 && loaded.LscTuya.LocalKey == "0123456789abcdef",
+                "LSC Turbo opt-in survives reload with key");
+            cfg.LscTuya.MaxFps = 5; cfg.Save(saved);
+            Check(OutputConfig.LoadEffective(packagePath, saved).LscTuya.MaxFps == 5, "LSC Turbo opt-out persists");
             File.WriteAllText(saved + ".lsc-gains.json", "{\"gainLeft\":999}");
             loaded = OutputConfig.LoadEffective(packagePath, saved);
             Check(loaded.LscTuya.GainLeft == 100 && loaded.LscTuya.LocalKey == "0123456789abcdef" && loaded.LscTuya.Enabled, "LSC corrupt sidecar leaves key and connection intact");
             Check(OutputConfig.ParseCommand(input.Replace("135", "201"), null, out _) != null, "LSC rejects out-of-range gain");
         }
 
-        private static void LscGroupedReconnectTest()
+        private static void LscGroupedReconnectTest(int mode)
         {
             var key = Encoding.ASCII.GetBytes("0123456789abcdef");
             var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
@@ -231,12 +250,18 @@ namespace Service
                         throw new IOException("grouped reconnect did not keep groups and cooldown");
                 }
             });
-            var settings = new LscTuyaSettings { Enabled = true, Host = "127.0.0.1", Port = port, DeviceId = "synthetic", LocalKey = "0123456789abcdef", Segments = 20, SmoothingMs = 0, MaxFps = 5 };
+            var settings = new LscTuyaSettings { Enabled = true, Host = "127.0.0.1", Port = port, DeviceId = "synthetic", LocalKey = "0123456789abcdef", Segments = 20, SmoothingMs = 0, MaxFps = mode };
             using (var output = new LscTuyaOutput(settings, (_, _) => {}))
             {
                 output.Start(); long end = Environment.TickCount64 + 15000;
                 while (!server.IsCompleted && Environment.TickCount64 < end) { output.Offer(SolidEdge(0,255,0)); Thread.Sleep(25); }
-                Check(server.Status == TaskStatus.RanToCompletion, "LSC TCP reconnect retains grouped mode and 500 ms cooldown");
+                Check(server.Status == TaskStatus.RanToCompletion, $"LSC mode {mode} TCP reconnect retains grouped mode and 500 ms cooldown");
+                if (mode == 7)
+                {
+                    using var status = JsonDocument.Parse(StatusJson.Build(output.WriteStatus));
+                    Check(status.RootElement.GetProperty("lastError").GetString().Contains("Turbo suspendu"),
+                        "LSC Turbo latched off after real TCP loss");
+                }
                 if (server.IsFaulted) Console.WriteLine(server.Exception?.GetBaseException().Message);
             }
             listener.Stop();

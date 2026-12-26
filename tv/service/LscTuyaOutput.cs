@@ -24,7 +24,7 @@ namespace Service
         private const int HeartbeatIntervalMs = 9000;
         private const int MaxBackoffMs = 15000;
         private const int KeyLockoutMs = 60000; // pause de securite apres 3 erreurs 914 consecutives
-        private const int SafeControlIntervalMs = 250; // jamais plus de 4 commandes TCP/s
+        private const int SafeControlIntervalMs = 250; // normal: 4 commandes TCP/s
 
         private readonly LscTuyaSettings _settings;
         private readonly Action<string, string> _log;
@@ -79,7 +79,21 @@ namespace Service
         private bool _groupSent;
         private int[] _waitingCycles;
         private long _sessionReadyAt;
-        private int TargetIntervalMs => Math.Max(SafeControlIntervalMs, 500 / Math.Max(1, _settings.MaxFps));
+        private int _turboStage;
+        private volatile bool _turboBlocked;
+        private bool TurboRequested => _settings.MaxFps == 7;
+        private int TargetIntervalMs => TurboRequested && !_turboBlocked
+            ? TurboInterval(_turboStage) : Math.Max(SafeControlIntervalMs, 500 / Math.Max(1, _settings.MaxFps));
+
+        internal static int TurboInterval(int stage) => stage <= 0 ? 250 : stage == 1 ? 200 : 167;
+        internal static int AdvanceTurbo(int stage, bool eligible, int stable, long quietMs)
+            => eligible && stable >= 12 && quietMs >= 10000 ? Math.Min(2, stage + 1) : stage;
+        private void BlockTurbo()
+        {
+            if (!TurboRequested) return;
+            _turboBlocked = true;
+            _turboStage = 0;
+        }
         private int RecoveryTarget(long now) => now < _transportCooldownUntil ? Math.Max(500, TargetIntervalMs) : TargetIntervalMs;
 
         // A single transport loss needs a brief recovery, not a minute-long penalty.
@@ -88,6 +102,7 @@ namespace Service
         internal static int TransportRecoveryInterval(int failures) => failures <= 2 ? 500 : 750;
         private void RegisterTransportFailure()
         {
+            BlockTurbo();
             _transportFailureStreak = Math.Min(3, _transportFailureStreak + 1);
             long now = Environment.TickCount64;
             _transportCooldownUntil = now + TransportCooldownMs(_transportFailureStreak);
@@ -113,9 +128,9 @@ namespace Service
             _sideByPhysicalZone = new int[zones];
             for (int z = 0; z < zones; z++) _sideByPhysicalZone[PhysicalZoneIndex(z, zones, settings.Clockwise, settings.StartOffset)] = ThreeSidePosition(z, zones).side;
             _preciseGroups = BuildZoneGroups(zones, settings.Clockwise, settings.StartOffset, 0);
-            // 5/6 are explicit mode selections in the pre-existing maxFps field.
+            // 5/6/7 are explicit mode selections in the pre-existing maxFps field.
             // Legacy values, including 2 and 4, still mean precise. No config migration.
-            int mode = settings.MaxFps == 5 ? 3 : settings.MaxFps == 6 ? 6 : 0;
+            int mode = settings.MaxFps == 5 || settings.MaxFps == 7 ? 3 : settings.MaxFps == 6 ? 6 : 0;
             _selectedGroups = mode == 0 ? _preciseGroups : BuildZoneGroups(zones, settings.Clockwise, settings.StartOffset, mode);
         }
 
@@ -181,7 +196,9 @@ namespace Service
             WriteMeasurement(w, "frameAgeMs", Interlocked.Read(ref _frameAgeMs));
             WriteMeasurement(w, "replyMs", Interlocked.Read(ref _replyMs));
             WriteMeasurement(w, "calibrationMs", Interlocked.Read(ref _calibrationMs));
-            w.WriteString("lastError", _groupFallback ? "Repli Precise (commande groupee ou connexion en erreur). " + (_lastError ?? "") : _lastError);
+            string detail = _groupFallback ? "Repli Precise (commande groupee ou connexion en erreur). " + (_lastError ?? "") : _lastError;
+            if (_turboBlocked) detail = "Turbo suspendu : cadence normale. " + (detail ?? "");
+            w.WriteString("lastError", detail);
             w.WriteEndObject();
         }
 
@@ -205,6 +222,7 @@ namespace Service
                     if (testRequested)
                     {
                         CloseSocket();
+                        _turboStage = 0; // restart every handshake at <= 4/s, latch remains blocked
                         _backoffMs = 1000;
                         _dynamicMinIntervalMs = RecoveryTarget(Environment.TickCount64);
                         _lastThrottleAt = Environment.TickCount64;
@@ -230,7 +248,12 @@ namespace Service
                         continue;
                     }
 
-                    WaitHandle.WaitAny(waits, 25);
+                    int pollMs = 25;
+                    // If a fresh frame is pending, wake exactly near the next paced
+                    // send rather than rounding up to the next 25 ms polling slot.
+                    if (TurboRequested && !_turboBlocked && Volatile.Read(ref _pendingFrame) != null)
+                        pollMs = (int)Math.Clamp(_dynamicMinIntervalMs - (Environment.TickCount64 - _lastControlAt), 1, 25);
+                    WaitHandle.WaitAny(waits, pollMs);
                     if (token.IsCancellationRequested) break;
 
                     DrainIncoming(_socket, _sessionKey);
@@ -481,7 +504,7 @@ namespace Service
                 return;
             }
 
-            // Une seule commande par cycle, unitaire ou groupee: 4 cmd/s maximum.
+            // Une seule commande par cycle, unitaire ou groupee: 4/s normal, Turbo 6/s maximum.
             var item = SelectZone(candidates, groups != _preciseGroups);
             var members = groups[item.zoneIndex];
             SendZoneDps61(members, item.r, item.g, item.b, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
@@ -511,6 +534,18 @@ namespace Service
         {
             _stableCommands = Math.Min(16, _stableCommands + 1);
             long now = Environment.TickCount64;
+            int stage = AdvanceTurbo(_turboStage, TurboRequested && !_turboBlocked && !_groupFallback &&
+                now >= _transportCooldownUntil && _dynamicMinIntervalMs == TargetIntervalMs,
+                _stableCommands, now - _lastThrottleAt);
+            if (stage != _turboStage)
+            {
+                _turboStage = stage;
+                _dynamicMinIntervalMs = TargetIntervalMs;
+                _stableCommands = 0;
+                _lastThrottleAt = now;
+                _log("LscTuyaTurbo", Invariant($"intervalMs={_dynamicMinIntervalMs}"));
+                return;
+            }
             int next = RecoveredInterval(_dynamicMinIntervalMs, RecoveryTarget(now), _stableCommands, now - _lastThrottleAt);
             if (next != _dynamicMinIntervalMs)
             {
@@ -705,6 +740,7 @@ namespace Service
 
         private void ThrottleOnProtocolError(int code, string detail)
         {
+            BlockTurbo();
             DisableGroupedAfterError();
             _dynamicMinIntervalMs = Math.Min(2000, Math.Max(500, _dynamicMinIntervalMs * 2));
             _stableCommands = 0;

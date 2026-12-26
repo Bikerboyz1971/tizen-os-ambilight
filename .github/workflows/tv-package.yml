@@ -77,8 +77,8 @@ jobs:
       - name: Build the package
         run: tv/scripts/make_package.sh tv/release
 
-      - name: Ensure 1.6.6 binaries are built from the requested sources
-        if: github.ref == 'refs/heads/test-lsc-1.6.6'
+      - name: Ensure 1.6.7 binaries are built from the requested sources
+        if: github.ref == 'refs/heads/test-lsc-1.6.7'
         run: |
           python3 - <<'PYTEST'
           import pathlib, zipfile, xml.etree.ElementTree as ET
@@ -86,10 +86,10 @@ jobs:
           assert len(packages) == 1, packages
           with zipfile.ZipFile(packages[0]) as z:
               assert z.testzip() is None
-              assert ET.fromstring(z.read("config.xml")).attrib["version"] == "1.6.6"
-              assert ET.fromstring(z.read("tizen-manifest.xml")).attrib["version"] == "1.6.6"
-              assert b"_transportFailureStreak" in z.read("bin/Service.dll")
-              assert b"gainLeft" in z.read("res/wgt/assets/app.js")
+              assert ET.fromstring(z.read("config.xml")).attrib["version"] == "1.6.7"
+              assert ET.fromstring(z.read("tizen-manifest.xml")).attrib["version"] == "1.6.7"
+              assert b"_turboStage" in z.read("bin/Service.dll")
+              assert b"Turbo" in z.read("res/wgt/assets/app.js")
           PYTEST
 
       - uses: actions/upload-artifact@v4
