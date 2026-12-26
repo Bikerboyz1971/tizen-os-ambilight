@@ -22,6 +22,12 @@ namespace Service
         private const int SendTimeoutMs = 2000;
         private const int HandshakeTimeoutMs = 3000;
         private const int HeartbeatIntervalMs = 9000;
+        private const int HeartbeatReplyTimeoutMs = 4000;
+        private const int HandoverQuietMs = 1000;
+        // Only one LSC writer (including a connecting worker) may own a TCP session.
+        // Old workers are cancelled before Service_App starts their replacements.
+        private static readonly SemaphoreSlim SessionOwner = new SemaphoreSlim(1, 1);
+        private static long _lastOwnerReleaseAt;
         private const int MaxBackoffMs = 15000;
         private const int KeyLockoutMs = 60000; // pause de securite apres 3 erreurs 914 consecutives
         private const int SafeControlIntervalMs = 250; // jamais plus de 4 commandes TCP/s
@@ -67,6 +73,10 @@ namespace Service
         private bool _groupSent;
         private int[] _waitingCycles;
         private long _sessionReadyAt;
+        private bool _heartbeatReplyObserved;
+        private bool _heartbeatOutstanding;
+        private long _heartbeatSentAt;
+        private long _lastAuthenticatedRxAt;
         private int TargetIntervalMs => Math.Max(SafeControlIntervalMs, 500 / Math.Max(1, _settings.MaxFps));
 
         private long _framesSent;
@@ -115,15 +125,13 @@ namespace Service
         public void TriggerTestConnection()
         {
             Interlocked.Exchange(ref _pendingTestConn, 1);
-            Interlocked.Exchange(ref _nextConnectTicks, 0);
-            Volatile.Write(ref _consecutive914, 0);
+            // The worker owns deadlines. Repeated UI requests must not bypass backoff.
             Signal();
         }
 
         public void TriggerTestColors()
         {
             Interlocked.Exchange(ref _testColorsUntilTicks, Environment.TickCount64 + 6000);
-            Interlocked.Exchange(ref _nextConnectTicks, 0);
             Signal();
         }
 
@@ -142,33 +150,54 @@ namespace Service
             w.WriteNumber("err904", Volatile.Read(ref _err904));
             w.WriteNumber("err905", Volatile.Read(ref _err905));
             w.WriteNumber("err914", Volatile.Read(ref _err914));
-            w.WriteString("lastError", _groupFallback ? "Repli Precise (commande groupee ou connexion en erreur). " + (_lastError ?? "") : _lastError);
+            w.WriteString("lastError", _groupFallback ? "Repli Precise (commande groupee refusee). " + (_lastError ?? "") : _lastError);
             w.WriteEndObject();
         }
 
         private void WorkerLoop()
         {
             var token = _cts.Token;
+            bool ownsSession = false;
+            try
+            {
+                SessionOwner.Wait(token);
+                ownsSession = true;
+                long quiet = HandoverQuietMs - (Environment.TickCount64 - Interlocked.Read(ref _lastOwnerReleaseAt));
+                if (quiet > 0) token.WaitHandle.WaitOne((int)quiet);
+                token.ThrowIfCancellationRequested();
+                RunSessionLoop(token);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+            finally
+            {
+                CloseSocket();
+                if (ownsSession)
+                {
+                    Interlocked.Exchange(ref _lastOwnerReleaseAt, Environment.TickCount64);
+                    SessionOwner.Release();
+                }
+            }
+        }
+
+        private void RunSessionLoop(CancellationToken token)
+        {
             var waits = new WaitHandle[] { _wake, token.WaitHandle };
             long lastHeartbeatAt = 0;
             long lastCycleAt = 0;
+            bool probePending = false;
 
             while (!token.IsCancellationRequested)
             {
                 try
                 {
                     bool testRequested = Interlocked.Exchange(ref _pendingTestConn, 0) == 1;
-                    if (testRequested)
-                    {
-                        CloseSocket();
-                        _backoffMs = 1000;
-                        _dynamicMinIntervalMs = TargetIntervalMs;
-                        _stableCommands = 0;
-                    }
+                    // A connection check on an established session uses its existing heartbeat.
+                    // It must not tear down the healthy socket or reset authentication lockout.
+                    probePending |= testRequested && !_sessionReady;
 
                     if (_socket == null || !_sessionReady)
                     {
-                        if (!_settings.AutoActivate && !testRequested && Interlocked.Read(ref _testColorsUntilTicks) <= Environment.TickCount64)
+                        if (!_settings.AutoActivate && !probePending && Interlocked.Read(ref _testColorsUntilTicks) <= Environment.TickCount64)
                         {
                             WaitHandle.WaitAny(waits, 250);
                             continue;
@@ -179,6 +208,7 @@ namespace Service
                             WaitHandle.WaitAny(waits, (int)Math.Min(waitMs, 1000));
                             continue;
                         }
+                        probePending = false;
                         ConnectAndNegotiate();
                         lastHeartbeatAt = Environment.TickCount64;
                         lastCycleAt = 0;
@@ -193,10 +223,20 @@ namespace Service
 
                     long now = Environment.TickCount64;
                     if (now - _sessionReadyAt >= 10000) _backoffMs = 1000;
-                    if (now - lastHeartbeatAt >= HeartbeatIntervalMs)
+                    // Only require a heartbeat reply once this controller has demonstrated
+                    // that it sends one; some Tuya variants intentionally omit acknowledgements.
+                    if (_heartbeatOutstanding && now - _heartbeatSentAt >= HeartbeatReplyTimeoutMs)
+                    {
+                        _heartbeatOutstanding = false;
+                        if (_heartbeatReplyObserved && _lastAuthenticatedRxAt < _heartbeatSentAt)
+                            throw new TimeoutException("Session silencieuse apres heartbeat (905).");
+                    }
+                    if (!_heartbeatOutstanding && (testRequested || now - lastHeartbeatAt >= HeartbeatIntervalMs))
                     {
                         SendFrame(_sessionKey, Tuya35Protocol.CmdHeartbeat, ReadOnlySpan<byte>.Empty);
-                        lastHeartbeatAt = now;
+                        _heartbeatSentAt = Environment.TickCount64;
+                        _heartbeatOutstanding = true;
+                        lastHeartbeatAt = _heartbeatSentAt;
                     }
 
                     long testUntil = Interlocked.Read(ref _testColorsUntilTicks);
@@ -240,7 +280,6 @@ namespace Service
                     FailAndBackoff(0, ex.Message);
                 }
             }
-            CloseSocket();
         }
 
         private void ConnectAndNegotiate()
@@ -254,21 +293,23 @@ namespace Service
                 ReceiveTimeout = HandshakeTimeoutMs
             };
 
+            // Publish the connecting socket before waiting so cancellation closes it as well.
+            // No later assignment may resurrect a socket from an already stopped worker.
+            Interlocked.Exchange(ref _socket, sock);
             try
             {
+                _cts.Token.ThrowIfCancellationRequested();
                 var connectTask = sock.ConnectAsync(_settings.Host, _settings.Port);
-                if (!connectTask.Wait(ConnectTimeoutMs))
+                if (!connectTask.Wait(ConnectTimeoutMs, _cts.Token))
                     throw new TimeoutException(Invariant($"Connexion TCP vers {Endpoint} > {ConnectTimeoutMs} ms"));
+                _cts.Token.ThrowIfCancellationRequested();
             }
-            catch
+            catch (AggregateException ex) when (ex.InnerException is SocketException)
             {
-                sock.Dispose();
-                throw;
+                throw (SocketException)ex.InnerException;
             }
-
-            if (_cts.IsCancellationRequested) { sock.Dispose(); return; }
-            _socket = sock;
             _powered = false;
+            _groupSent = false;
             _connected = true;
             _sessionReady = false;
             _rxLen = 0;
@@ -289,6 +330,8 @@ namespace Service
                     Handle914Lockout(errMsg ?? "Cle locale rejetee par le boitier (914).");
                     return;
                 }
+                if (errCode == Tuya35Protocol.ErrOffline)
+                    throw new TimeoutException(errMsg ?? "Negociation Tuya sans reponse (905).");
                 if (errCode == Tuya35Protocol.ErrPayload)
                     Interlocked.Increment(ref _err904);
                 throw new InvalidOperationException(errMsg ?? "Pas de reponse 0x04 lors de la negociation Tuya 3.5 (904).");
@@ -316,6 +359,10 @@ namespace Service
 
             // Derivation de la cle de session AES-128-GCM
             _sessionKey = Tuya35Crypto.DeriveSessionKeyV35(_localKeyBytes, clientNonce, deviceNonce);
+            _cts.Token.ThrowIfCancellationRequested();
+            _heartbeatOutstanding = false;
+            _lastAuthenticatedRxAt = 0;
+            _dynamicMinIntervalMs = TargetIntervalMs;
             _sessionReady = true;
             _sessionReadyAt = Environment.TickCount64;
             Volatile.Write(ref _consecutive914, 0);
@@ -340,7 +387,6 @@ namespace Service
 
         private void Handle914Lockout(string message)
         {
-            DisableGroupedAfterError();
             CloseSocket();
             Interlocked.Increment(ref _sendErrors);
             _lastError = message;
@@ -538,7 +584,6 @@ namespace Service
         {
             errCode = Tuya35Protocol.ErrNone;
             errDetail = null;
-            sock.ReceiveTimeout = timeoutMs;
             long deadline = Environment.TickCount64 + timeoutMs;
 
             while (Environment.TickCount64 < deadline)
@@ -547,6 +592,9 @@ namespace Service
                     return pkt;
 
                 if (_rxLen >= _rxBuf.Length) _rxLen = 0;
+                _cts.Token.ThrowIfCancellationRequested();
+                int remaining = (int)Math.Max(1, deadline - Environment.TickCount64);
+                sock.ReceiveTimeout = remaining;
                 int n = sock.Receive(_rxBuf, _rxLen, _rxBuf.Length - _rxLen, SocketFlags.None);
                 if (n <= 0)
                 {
@@ -564,41 +612,54 @@ namespace Service
         private void DrainIncoming(Socket sock, byte[] key)
         {
             if (sock == null || key == null) return;
-            while (sock.Poll(0, SelectMode.SelectRead))
+            // Decode pending complete messages even when no new socket bytes arrive.
+            // Bound each RX turn so noisy input cannot starve the frame writer.
+            for (int budget = 32; budget > 0; budget--)
             {
-                if (_rxLen >= _rxBuf.Length) _rxLen = 0;
-                int n = sock.Receive(_rxBuf, _rxLen, _rxBuf.Length - _rxLen, SocketFlags.None);
-                if (n <= 0) throw new SocketException((int)SocketError.ConnectionReset);
-                _rxLen += n;
-
-                while (Tuya35Protocol.TryDecodeFrameV35(_rxBuf, ref _rxLen, key, out var pkt, out int err, out string detail))
+                _cts.Token.ThrowIfCancellationRequested();
+                if (Tuya35Protocol.TryDecodeFrameV35(_rxBuf, ref _rxLen, key, out var pkt, out int err, out string detail))
                 {
                     if (err == Tuya35Protocol.ErrPayload)
                     {
                         Interlocked.Increment(ref _err904);
-                        ThrottleOnProtocolError(904, detail);
+                        // Malformed RX does not prove that the grouped LED command is unsupported.
+                        ThrottleOnProtocolError(904, detail, false);
                     }
                     else if (err == Tuya35Protocol.ErrKeyVer)
                     {
                         Interlocked.Increment(ref _err914);
-                        _dynamicMinIntervalMs = Math.Max(500, _dynamicMinIntervalMs);
-                        _stableCommands = 0;
-                        Handle914Lockout(detail ?? "Session Tuya 3.5 desynchronisee (914).");
-                        // Stop this iteration; do not send on the disposed socket.
+                        // Established session key failure: renegotiate, not a local-key lockout.
+                        FailAndBackoff(914, detail ?? "Session Tuya 3.5 desynchronisee (914).");
                         return;
                     }
-                    else if (pkt?.ReturnCode is uint rc && rc != 0)
+                    else if (pkt != null)
                     {
-                        Interlocked.Increment(ref _err904);
-                        ThrottleOnProtocolError(904, Invariant($"Code retour boitier non nul ({rc})."));
+                        _lastAuthenticatedRxAt = Environment.TickCount64;
+                        if (pkt.Command == Tuya35Protocol.CmdHeartbeat && (!pkt.ReturnCode.HasValue || pkt.ReturnCode.Value == 0))
+                        {
+                            _heartbeatReplyObserved = true;
+                            _heartbeatOutstanding = false;
+                        }
+                        if (pkt.ReturnCode is uint rc && rc != 0)
+                        {
+                            Interlocked.Increment(ref _err904);
+                            ThrottleOnProtocolError(904, Invariant($"Code retour boitier non nul ({rc})."),
+                                pkt.Command == Tuya35Protocol.CmdControlNew);
+                        }
                     }
+                    continue;
                 }
+                if (!sock.Poll(0, SelectMode.SelectRead)) break;
+                if (_rxLen >= _rxBuf.Length) _rxLen = 0;
+                int n = sock.Receive(_rxBuf, _rxLen, _rxBuf.Length - _rxLen, SocketFlags.None);
+                if (n <= 0) throw new SocketException((int)SocketError.ConnectionReset);
+                _rxLen += n;
             }
         }
 
-        private void ThrottleOnProtocolError(int code, string detail)
+        private void ThrottleOnProtocolError(int code, string detail, bool rejectGroup)
         {
-            DisableGroupedAfterError();
+            if (rejectGroup) DisableGroupedAfterError();
             _dynamicMinIntervalMs = Math.Min(2000, Math.Max(500, _dynamicMinIntervalMs * 2));
             _stableCommands = 0;
             _lastSentRgb = null;
@@ -690,10 +751,10 @@ namespace Service
 
         private void FailAndBackoff(int code, string reason)
         {
-            DisableGroupedAfterError();
+            // A transport failure does not invalidate the selected color mode.
             CloseSocket();
             _stableCommands = 0;
-            _dynamicMinIntervalMs = Math.Min(2000, Math.Max(500, _dynamicMinIntervalMs * 2));
+            _dynamicMinIntervalMs = TargetIntervalMs;
             Interlocked.Increment(ref _sendErrors);
             _lastError = reason;
             int wait = _backoffMs;

@@ -191,6 +191,9 @@ namespace Service
             }
             listener.Stop();
             LscGroupedRuntimeTest();
+            LscReconnectPreservesModeTest();
+            LscHandoverTest();
+            LscHeartbeatRecoveryTest();
         }
 
         private static void LscGroupedRuntimeTest()
@@ -228,6 +231,166 @@ namespace Service
                 while (!server.IsCompleted && Environment.TickCount64 < end)
                 { output.Offer(SolidEdge(255,0,0)); Thread.Sleep(25); }
                 Check(server.Status == TaskStatus.RanToCompletion, "LSC grouped loopback pacing / no ACK / explicit reject -> singleton");
+                if (server.IsFaulted) Console.WriteLine(server.Exception?.GetBaseException().Message);
+            }
+            listener.Stop();
+        }
+
+        // A dropped TCP session and a failed negotiation must not permanently
+        // downgrade the previously working three-group render mode.
+        private static void LscReconnectPreservesModeTest()
+        {
+            var key = Encoding.ASCII.GetBytes("0123456789abcdef");
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            int stage = 0;
+            var server = Task.Run(() =>
+            {
+                using (var c = listener.AcceptTcpClient())
+                {
+                    c.ReceiveTimeout = 7000;
+                    var session = LscMockHandshake(c.GetStream(), key);
+                    if (LscMockReadDps(c.GetStream(), session).bytes.Length <= 13)
+                        throw new IOException("expected group before outage");
+                }
+                using (var c = listener.AcceptTcpClient())
+                {
+                    c.ReceiveTimeout = 7000;
+                    // Accept TCP, consume start, never answer. Verify client closes
+                    // bounded handshake before it opens another connection.
+                    var start = LscMockRead(c.GetStream(), key);
+                    if (start.Command != Tuya35Protocol.CmdSessKeyNegStart)
+                        throw new IOException("expected negotiation");
+                    if (c.GetStream().ReadByte() != -1) throw new IOException("expected closure");
+                }
+                Volatile.Write(ref stage, 1);
+                using (var c = listener.AcceptTcpClient())
+                {
+                    c.ReceiveTimeout = 7000;
+                    var session = LscMockHandshake(c.GetStream(), key);
+                    var p = LscMockReadDps(c.GetStream(), session);
+                    if (p.bytes.Length <= 13 || BinaryPrimitives.ReadUInt16BigEndian(p.bytes.AsSpan(5,2)) != 240)
+                        throw new IOException("expected grouped latest blue after outage");
+                }
+            });
+            var settings = new LscTuyaSettings { Enabled = true, Host = "127.0.0.1", Port = port,
+                DeviceId = "synthetic", LocalKey = "0123456789abcdef", Segments = 20, SmoothingMs = 0, MaxFps = 5 };
+            using (var output = new LscTuyaOutput(settings, (_,_) => {}))
+            {
+                output.Start();
+                long end = Environment.TickCount64 + 18000;
+                while (!server.IsCompleted && Environment.TickCount64 < end)
+                {
+                    output.Offer(Volatile.Read(ref stage) == 0 ? SolidEdge(255,0,0) : SolidEdge(0,0,255));
+                    Thread.Sleep(25);
+                }
+                Check(server.Status == TaskStatus.RanToCompletion, "LSC timeout reconnect keeps grouped mode and latest frame");
+                if (server.IsFaulted) Console.WriteLine(server.Exception?.GetBaseException().Message);
+            }
+            listener.Stop();
+        }
+
+        // Emulates Service_App changing mode during negotiation. The second worker
+        // must never start while the first still owns its connecting socket.
+        private static void LscHandoverTest()
+        {
+            var key = Encoding.ASCII.GetBytes("0123456789abcdef");
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            int stage = 0;
+            var server = Task.Run(() =>
+            {
+                using (var first = listener.AcceptTcpClient())
+                {
+                    first.ReceiveTimeout = 7000;
+                    LscMockRead(first.GetStream(), key);
+                    Volatile.Write(ref stage, 1);
+                    if (first.GetStream().ReadByte() != -1) throw new IOException("old socket still active");
+                    long closedAt = Environment.TickCount64;
+                    using var next = listener.AcceptTcpClient();
+                    next.ReceiveTimeout = 7000;
+                    if (Environment.TickCount64 - closedAt < 700) throw new IOException("no handover quiet period");
+                    var session = LscMockHandshake(next.GetStream(), key);
+                    if (LscMockReadDps(next.GetStream(), session).bytes.Length <= 13)
+                        throw new IOException("replacement lost selected mode");
+                }
+            });
+            var oldSettings = new LscTuyaSettings { Enabled = true, Host = "127.0.0.1", Port = port,
+                DeviceId = "synthetic", LocalKey = "0123456789abcdef", Segments = 20, MaxFps = 2 };
+            var settings = new LscTuyaSettings { Enabled = true, Host = "127.0.0.1", Port = port,
+                DeviceId = "synthetic", LocalKey = "0123456789abcdef", Segments = 20, MaxFps = 5 };
+            using (var old = new LscTuyaOutput(oldSettings, (_,_) => {}))
+            using (var next = new LscTuyaOutput(settings, (_,_) => {}))
+            {
+                old.Start();
+                bool started = SpinWait.SpinUntil(() => Volatile.Read(ref stage) == 1, 6000);
+                Check(started, "LSC old worker reached negotiation");
+                old.RequestStop();
+                next.Start();
+                long end = Environment.TickCount64 + 10000;
+                while (!server.IsCompleted && Environment.TickCount64 < end)
+                { next.Offer(SolidEdge(0,255,0)); Thread.Sleep(25); }
+                Check(server.Status == TaskStatus.RanToCompletion, "LSC mode change closes old transport before replacement");
+                if (server.IsFaulted) Console.WriteLine(server.Exception?.GetBaseException().Message);
+            }
+            listener.Stop();
+        }
+
+        private static void LscHeartbeatRecoveryTest()
+        {
+            var key = Encoding.ASCII.GetBytes("0123456789abcdef");
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            int stage = 0;
+            var server = Task.Run(() =>
+            {
+                using (var c = listener.AcceptTcpClient())
+                {
+                    c.ReceiveTimeout = 10000;
+                    var stream = c.GetStream();
+                    var session = LscMockHandshake(stream, key);
+                    LscMockReadDps(stream, session);
+                    Volatile.Write(ref stage, 1);
+                    Tuya35Protocol.DecodedPacket hb;
+                    do { hb = LscMockRead(stream, session); } while (hb.Command != Tuya35Protocol.CmdHeartbeat);
+                    var reply = Tuya35Protocol.EncodeFrameV35(session, hb.Sequence, hb.Command, new byte[]{0,0,0,0});
+                    stream.Write(reply, 0, reply.Length);
+                    Volatile.Write(ref stage, 2);
+                    do { hb = LscMockRead(stream, session); } while (hb.Command != Tuya35Protocol.CmdHeartbeat);
+                    Volatile.Write(ref stage, 3);
+                    // No response now; keep TCP open and wait for the watchdog.
+                    while (stream.ReadByte() != -1) { }
+                    Volatile.Write(ref stage, 4);
+                }
+                using (var c = listener.AcceptTcpClient())
+                {
+                    c.ReceiveTimeout = 7000;
+                    var session = LscMockHandshake(c.GetStream(), key);
+                    if (LscMockReadDps(c.GetStream(), session).bytes.Length <= 13)
+                        throw new IOException("heartbeat recovery downgraded mode");
+                }
+            });
+            var settings = new LscTuyaSettings { Enabled = true, Host = "127.0.0.1", Port = port,
+                DeviceId = "synthetic", LocalKey = "0123456789abcdef", Segments = 20, SmoothingMs = 0, MaxFps = 5 };
+            using (var output = new LscTuyaOutput(settings, (_,_) => {}))
+            {
+                output.Start();
+                long end = Environment.TickCount64 + 22000;
+                int requested = 0;
+                long retryAt = 0;
+                while (!server.IsCompleted && Environment.TickCount64 < end)
+                {
+                    int current = Volatile.Read(ref stage);
+                    if (current == 0 || current >= 4)
+                        output.Offer(SolidEdge(255,0,0));
+                    if ((current == 1 || current == 2) && current != requested && Environment.TickCount64 >= retryAt)
+                    { output.TriggerTestConnection(); requested = current; retryAt = Environment.TickCount64 + 500; }
+                    Thread.Sleep(25);
+                }
+                Check(server.Status == TaskStatus.RanToCompletion, "LSC known heartbeat silence recovers without competing session");
                 if (server.IsFaulted) Console.WriteLine(server.Exception?.GetBaseException().Message);
             }
             listener.Stop();
