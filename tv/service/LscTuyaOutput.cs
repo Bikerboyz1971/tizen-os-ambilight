@@ -68,6 +68,7 @@ namespace Service
         private volatile bool _connected;
         private volatile bool _sessionReady;
         private volatile string _lastError;
+        private string _ioPhase = "Connexion TCP";
         private long _nextConnectTicks;
         private int _backoffMs = 1000;
         private int _consecutive914;
@@ -153,11 +154,16 @@ namespace Service
         // Repeated losses lengthen the cooldown; normal mode remains 250 ms.
         internal static int TransportCooldownMs(int failures) => failures <= 1 ? 8000 : failures == 2 ? 16000 : 30000;
         internal static int TransportRecoveryInterval(int failures) => failures <= 2 ? 500 : 750;
-        private void RegisterTransportFailure(bool recoverable = false)
+        private void RegisterTransportFailure(bool recoverable = false, bool connectionAttempt = false)
         {
-            // One automatic retry only, and only after a previously live TCP session.
-            _transportRetryPending = TurboPlusRequested && recoverable && !_turboBlocked && !_groupFallback && _transportRetryUsed == 0;
-            BlockTurbo();
+            // Failed startup/renegotiation attempts cannot demonstrate that Turbo
+            // overloaded the device. Keep cooldown, but preserve any live-loss retry.
+            // Authentication/protocol errors still latch the protection.
+            if (!connectionAttempt)
+            {
+                _transportRetryPending = TurboPlusRequested && recoverable && !_turboBlocked && !_groupFallback && _transportRetryUsed == 0;
+                BlockTurbo();
+            }
             _transportFailureStreak = Math.Min(3, _transportFailureStreak + 1);
             long now = Environment.TickCount64;
             _transportCooldownUntil = now + TransportCooldownMs(_transportFailureStreak);
@@ -435,13 +441,13 @@ namespace Service
                 {
                     if (token.IsCancellationRequested) break;
                     Interlocked.Increment(ref _err905);
-                    FailAndBackoff(905, $"Erreur reseau TCP (905): {sex.SocketErrorCode}");
+                    FailAndBackoff(905, $"905 {_ioPhase}: {sex.SocketErrorCode}");
                 }
                 catch (TimeoutException tex)
                 {
                     if (token.IsCancellationRequested) break;
                     Interlocked.Increment(ref _err905);
-                    FailAndBackoff(905, $"Delai expire (905): {tex.Message}");
+                    FailAndBackoff(905, $"905 {_ioPhase}: {tex.Message}");
                 }
                 catch (Exception ex)
                 {
@@ -454,6 +460,7 @@ namespace Service
 
         private void ConnectAndNegotiate()
         {
+            _ioPhase = "Connexion TCP";
             _localKeyBytes = Tuya35Crypto.ParseLocalKey(_settings.LocalKey);
 
             var sock = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
@@ -492,6 +499,7 @@ namespace Service
             _seq = 0;
 
             // Etape 1 : SESS_KEY_NEG_START (0x03) -> 16 octets clientNonce chiffres avec localKey
+            _ioPhase = "Negociation Tuya 0x03/0x04";
             byte[] clientNonce = new byte[Tuya35Crypto.NonceSize];
             RandomNumberGenerator.Fill(clientNonce);
             SendFrame(_localKeyBytes, Tuya35Protocol.CmdSessKeyNegStart, clientNonce);
@@ -529,12 +537,14 @@ namespace Service
             }
 
             // Etape 3 : SESS_KEY_NEG_FINISH (0x05) -> HMAC-SHA256(localKey, deviceNonce)(32)
+            _ioPhase = "Negociation Tuya 0x05";
             byte[] finishHmac = Tuya35Crypto.HmacSha256(_localKeyBytes, deviceNonce);
             SendFrame(_localKeyBytes, Tuya35Protocol.CmdSessKeyNegFinish, finishHmac);
 
             // Derivation de la cle de session AES-128-GCM
             _sessionKey = Tuya35Crypto.DeriveSessionKeyV35(_localKeyBytes, clientNonce, deviceNonce);
             _sessionReady = true;
+            _ioPhase = "Session active";
             _sessionReadyAt = Environment.TickCount64;
             _lastThrottleAt = _sessionReadyAt;
             _lastDpsAt = 0;
@@ -849,6 +859,7 @@ namespace Service
                 if (delay > 0) _cts.Token.WaitHandle.WaitOne((int)delay);
                 _cts.Token.ThrowIfCancellationRequested();
             }
+            if (_sessionReady) _ioPhase = dps ? "Envoi DPS 61" : cmd == Tuya35Protocol.CmdHeartbeat ? "Heartbeat" : "Envoi commande";
             var sock = _socket ?? throw new SocketException((int)SocketError.NotConnected);
             uint seq = ++_seq;
             byte[] frame = Tuya35Protocol.EncodeFrameV35(key, seq, cmd, plaintext);
@@ -903,6 +914,7 @@ namespace Service
         private void DrainIncoming(Socket sock, byte[] key)
         {
             if (sock == null || key == null) return;
+            if (_sessionReady) _ioPhase = "Reception session";
             while (sock.Poll(0, SelectMode.SelectRead))
             {
                 if (_rxLen >= _rxBuf.Length) _rxLen = 0;
@@ -1061,7 +1073,7 @@ namespace Service
             if (code == 904) DisableGroupedAfterError();
             bool wasLive = _sessionReady && code == 905;
             CloseSocket();
-            RegisterTransportFailure(wasLive);
+            RegisterTransportFailure(wasLive, code == 905 && !wasLive);
             Interlocked.Increment(ref _sendErrors);
             _lastError = reason;
             int wait = _backoffMs;

@@ -414,13 +414,24 @@ function Outputs({ link, controllers, prev }: { link: ServiceLink; controllers: 
   // As on Home: the listed hosts; while none is listed, the ones lost in this session.
   const listed = !esp?.enabled ? [] : controllers.filter((x) => x.present === esp.hosts.length > 0);
   const hh = status?.hyperhdr;
+  const lsc = status?.lscTuya;
   const hrow = hyperHdrRow(link);
 
   return (
     <StatusList label="Outputs">
+      {lsc?.enabled && <div class="diag-output">
+        <StatusLine tone={lsc.sessionReady ? 'ok' : 'bad'} title="LSC / Tuya 3.5"
+          detail={lsc.endpoint} value={lsc.sessionReady ? 'Connected' : lsc.connected ? 'Negotiating' : 'Offline'} />
+        <Facts rows={[
+          ['DPS 61', String(lsc.commandsSent)],
+          ['Groups / interval', `${lsc.effectiveGroups ?? '—'} / ${lsc.intervalMs ?? '—'} ms`],
+          ['Errors 904 / 905 / 914', `${lsc.err904} / ${lsc.err905} / ${lsc.err914}`],
+          ...(lsc.lastError ? [['Status', <span class="diag-wrap">{lsc.lastError}</span>] as Fact] : []),
+        ]} />
+      </div>}
       {!esp ? <StatusLine tone="off" title="LED controller" detail="—" value="—" />
         : !esp.enabled ? <StatusLine tone="off" title="LED controllers" detail="Turned off in the output settings" value="Off" />
-          : !listed.length ? <StatusLine tone="warn" title="LED controller" detail="Searching the network" value="Not found" /> : null}
+          : !listed.length ? <StatusLine tone="warn" title="ESP32 controller" detail="Searching the network" value="Not found" /> : null}
       {listed.map((x, i) => {
         const row = controllerRow(x, controllerTitle(i, listed.length), status, prev);
         const m = x.metrics;

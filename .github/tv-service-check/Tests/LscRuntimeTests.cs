@@ -183,6 +183,7 @@ namespace Service
             LscGroupedReconnectTest(5);
             LscGroupedReconnectTest(7);
             LscGroupedReconnectTest(8);
+            LscStartupRetryTest();
             LscCalibrationResumeTest(7);
             LscCalibrationResumeTest(8);
             LscCalibrationResumeTest(8, 2);
@@ -310,6 +311,64 @@ namespace Service
                         "LSC Turbo latched off after real TCP loss");
                 }
                 if (server.IsFaulted) Console.WriteLine(server.Exception?.GetBaseException().Message);
+            }
+            listener.Stop();
+        }
+
+        // Reproduces startup timeout before any DPS: 905 must not suspend Turbo
+        // permanently, and the next session must send the fresh image.
+        private static void LscStartupRetryTest()
+        {
+            var key = Encoding.ASCII.GetBytes("0123456789abcdef");
+            var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            using var release = new ManualResetEventSlim(false);
+            using var gotColor = new ManualResetEventSlim(false);
+            var server = Task.Run(() => {
+                using (var first = listener.AcceptTcpClient())
+                {
+                    // Accept TCP, but deliberately never negotiate.
+                    Thread.Sleep(3500);
+                }
+                using (var second = listener.AcceptTcpClient())
+                {
+                    second.ReceiveTimeout = 5000;
+                    var stream = second.GetStream();
+                    var session = LscMockHandshake(stream, key);
+                    var a = LscMockReadDps(stream, session);
+                    if (a.bytes.Length <= 13 || BinaryPrimitives.ReadUInt16BigEndian(a.bytes.AsSpan(5,2)) != 120)
+                        throw new IOException("expected fresh grouped green after startup retry");
+                    gotColor.Set();
+                    release.Wait(5000);
+                }
+            });
+            var settings = new LscTuyaSettings { Enabled = true, Host = "127.0.0.1", Port = port, DeviceId = "synthetic",
+                LocalKey = "0123456789abcdef", Segments = 20, SmoothingMs = 0, MaxFps = 8 };
+            using (var output = new LscTuyaOutput(settings, (_, _) => {}))
+            {
+                output.Start(); long end = Environment.TickCount64 + 15000;
+                bool sawHandshakeError = false;
+                while (!gotColor.IsSet && !server.IsCompleted && Environment.TickCount64 < end)
+                {
+                    using var status = JsonDocument.Parse(StatusJson.Build(output.WriteStatus));
+                    var root = status.RootElement;
+                    if (root.GetProperty("err905").GetInt32() > 0)
+                    {
+                        string detail = root.GetProperty("lastError").GetString() ?? "";
+                        sawHandshakeError |= detail.Contains("905 Negociation Tuya 0x03/0x04") &&
+                            !detail.Contains("Turbo suspendu");
+                    }
+                    output.Offer(root.GetProperty("err905").GetInt32() == 0 ? SolidEdge(255,0,0) : SolidEdge(0,255,0));
+                    Thread.Sleep(25);
+                }
+                using var recovered = JsonDocument.Parse(StatusJson.Build(output.WriteStatus));
+                var r = recovered.RootElement;
+                Check(sawHandshakeError && gotColor.IsSet && r.GetProperty("sessionReady").GetBoolean() &&
+                    !(r.GetProperty("lastError").GetString() ?? "").Contains("Turbo suspendu") &&
+                    r.GetProperty("effectiveGroups").GetInt32() == 3,
+                    "LSC startup handshake timeout is identified and recovered without permanent Turbo suspension");
+                release.Set();
+                server.Wait(5000);
             }
             listener.Stop();
         }
