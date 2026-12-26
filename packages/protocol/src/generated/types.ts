@@ -1442,6 +1442,25 @@ export interface LscTuyaOutputEnabled {
    */
   err914: number
   /**
+   * @minimum 0
+   */
+  sessionAuthErrors?: number
+  /**
+   * @minimum 0
+   */
+  handshakeAuthErrors?: number
+  /**
+   * @minimum 0
+   */
+  authRecoveries?: number
+  /**
+   * @minimum 0
+   */
+  lateFinishAcks?: number
+  sessionVerified?: boolean
+  authSuspect?: boolean
+  preciseFallback?: boolean
+  /**
    * @minimum 250
    * @maximum 2000
    */

@@ -163,6 +163,15 @@ namespace Service
             return frame;
         }
 
+        // Describes a rejected packet without returning any unauthenticated data.
+        public sealed class AuthReject
+        {
+            public uint Command { get; set; }
+            public uint Sequence { get; set; }
+            public bool LocalKeyAuthenticated { get; set; }
+            public bool LocalFinishAck { get; set; }
+        }
+
         // Extrait et dechiffre une trame Tuya v3.5 depuis un tampon de reception TCP.
         // Retourne true si une trame complete a ete consommee (meme en cas d'erreur protocolaire signalee par errorCode).
         public static bool TryDecodeFrameV35(
@@ -171,8 +180,17 @@ namespace Service
             byte[] key,
             out DecodedPacket packet,
             out int errorCode,
-            out string errorDetail)
+            out string errorDetail) =>
+            TryDecodeFrameV35(rxBuffer, ref rxLen, key, out packet, out errorCode, out errorDetail, out _, null);
+
+        // A second key is used only to classify failed session packets. It never
+        // turns a session authentication failure into an accepted packet.
+        public static bool TryDecodeFrameV35(
+            byte[] rxBuffer, ref int rxLen, byte[] key,
+            out DecodedPacket packet, out int errorCode, out string errorDetail,
+            out AuthReject rejected, byte[] diagnosticLocalKey)
         {
+            rejected = null;
             packet = null;
             errorCode = ErrNone;
             errorDetail = null;
@@ -232,8 +250,22 @@ namespace Service
             }
             catch (CryptographicException)
             {
+                rejected = new AuthReject { Command = cmd, Sequence = seq };
+                if (diagnosticLocalKey != null)
+                {
+                    try
+                    {
+                        byte[] diagnostic = Tuya35Crypto.DecryptGcm(diagnosticLocalKey, iv, cipher, tag, aad);
+                        rejected.LocalKeyAuthenticated = true;
+                        rejected.LocalFinishAck = cmd == CmdSessKeyNegFinish &&
+                            (diagnostic.Length == 0 || (diagnostic.Length == 4 &&
+                            BinaryPrimitives.ReadUInt32BigEndian(diagnostic) == 0));
+                        CryptographicOperations.ZeroMemory(diagnostic);
+                    }
+                    catch (CryptographicException) { }
+                }
                 errorCode = ErrKeyVer;
-                errorDetail = "Echec d'authentification AES-GCM (914 : verifier la cle locale ou la session).";
+                errorDetail = "Echec d'authentification AES-GCM (914).";
                 return true;
             }
             finally { ConsumeBytes(rxBuffer, ref rxLen, totalFrame); }

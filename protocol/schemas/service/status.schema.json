@@ -643,6 +643,31 @@
           "type": "integer",
           "minimum": 0
         },
+        "sessionAuthErrors": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "handshakeAuthErrors": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "authRecoveries": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "lateFinishAcks": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sessionVerified": {
+          "type": "boolean"
+        },
+        "authSuspect": {
+          "type": "boolean"
+        },
+        "preciseFallback": {
+          "type": "boolean"
+        },
         "controlIntervalMs": {
           "type": "integer",
           "minimum": 250,

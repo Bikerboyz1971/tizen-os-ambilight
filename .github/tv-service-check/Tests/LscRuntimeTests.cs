@@ -24,6 +24,7 @@ namespace Service
         private static void LscRuntimeTests()
         {
             LscAdaptiveTests();
+            LscAuthGuardTests();
             // Distinct per-edge colors: yellow bottom must never become a U-zone.
             var rgb = new byte[42];
             var colors = new byte[][] { new byte[]{255,0,0}, new byte[]{0,255,0}, new byte[]{255,255,0}, new byte[]{0,0,255} };
@@ -196,6 +197,9 @@ namespace Service
             LscHandoverTest();
             LscHeartbeatRecoveryTest();
             LscStaleMailboxTest();
+            LscIsolatedAuthFailureTest();
+            LscAuthProbeTimeoutTest();
+            LscRepeatedAuthFailureFallbackTest();
         }
 
         private static void LscAdaptiveTests()
@@ -491,7 +495,220 @@ namespace Service
             listener.Stop();
         }
 
-        private static byte[] LscMockHandshake(NetworkStream stream, byte[] key, int delayMs = 0)
+        private static void LscAuthGuardTests()
+        {
+            var guard = new LscTuyaOutput.SessionAuthGuard();
+            Check(!guard.Reject(100) && guard.Pending && !guard.Expired(4099),
+                "LSC 914 one invalid packet opens a bounded verification window");
+            guard.MarkProbed();
+            Check(guard.Probed && guard.Expired(4100), "LSC 914 verification cannot wait forever");
+            guard.Reset();
+            Check(!guard.Pending && !guard.Probed && !guard.Expired(100000), "LSC 914 authenticated RX resets suspect");
+            Check(!guard.Reject(0) && !guard.Reject(10) && guard.Reject(20),
+                "LSC 914 three consecutive rejects require recovery");
+            var group = new LscTuyaOutput.GroupAuthGuard();
+            Check(!group.SessionFailed(0,true) && !group.SessionFailed(1200,false)
+                && group.SessionFailed(3000,true), "LSC 914 repeated grouped session failures select precise fallback");
+            group = new LscTuyaOutput.GroupAuthGuard();
+            Check(!group.SessionFailed(1,true) && !group.SessionFailed(600002,true),
+                "LSC 914 isolated grouped faults more than ten minutes apart do not downgrade");
+            Check(!LscTuyaOutput.HeartbeatDue(9000, 0, 8999) &&
+                LscTuyaOutput.HeartbeatDue(15000,0,14999) &&
+                LscTuyaOutput.HeartbeatDue(10000,0,100), "LSC active vs idle heartbeat cadence");
+            guard.Reset();
+            bool stable = true;
+            // Fifteen simulated minutes of intermittent invalid packets, each
+            // followed by a valid current-key packet. No accumulating failure.
+            for (long now = 0; now < 900000; now += 9000)
+            {
+                stable &= !guard.Reject(now) && !guard.Expired(now + 100);
+                guard.Reset();
+            }
+            Check(stable && !guard.Pending, "LSC simulated 15 min isolated 914 events do not accumulate");
+            var key = Encoding.ASCII.GetBytes("0123456789abcdef");
+            var session = Encoding.ASCII.GetBytes("fedcba9876543210");
+            var local = Tuya35Protocol.EncodeFrameV35(key, 1, Tuya35Protocol.CmdSessKeyNegFinish, new byte[4]);
+            var buf = new byte[8192];
+            Buffer.BlockCopy(local,0,buf,0,local.Length); int len=local.Length;
+            Check(Tuya35Protocol.TryDecodeFrameV35(buf, ref len, session, out var pkt, out int err, out _,
+                out var rejected, key) && pkt == null && err == 914 && rejected.LocalFinishAck &&
+                rejected.LocalKeyAuthenticated && len == 0, "LSC late locally authenticated ACK never becomes a session packet");
+            local[local.Length-5] ^= 1;
+            Buffer.BlockCopy(local,0,buf,0,local.Length); len=local.Length;
+            Check(Tuya35Protocol.TryDecodeFrameV35(buf, ref len, session, out pkt, out err, out _,
+                out rejected, key) && pkt == null && err == 914 && !rejected.LocalKeyAuthenticated &&
+                !rejected.LocalFinishAck, "LSC tampered negotiation ACK cannot be treated as authenticated");
+        }
+
+        private static LscTuyaSettings AuthSettings(int port) =>
+            new LscTuyaSettings { Enabled = true, Host = "127.0.0.1", Port = port,
+                DeviceId = "synthetic", LocalKey = "0123456789abcdef", Segments = 20, SmoothingMs = 0, MaxFps = 5 };
+
+        private static void LscBadTag(NetworkStream stream, byte[] session, uint seq)
+        {
+            var bad = Tuya35Protocol.EncodeFrameV35(session, seq, Tuya35Protocol.CmdControlNew, new byte[4]);
+            bad[bad.Length-5] ^= 1;
+            stream.Write(bad,0,bad.Length);
+        }
+
+        private static void LscOkStatus(NetworkStream stream, byte[] session, uint seq, uint cmd)
+        {
+            var ok = Tuya35Protocol.EncodeFrameV35(session, seq, cmd, new byte[4]);
+            stream.Write(ok,0,ok.Length);
+        }
+
+        private static void LscIsolatedAuthFailureTest()
+        {
+            var key = Encoding.ASCII.GetBytes("0123456789abcdef");
+            var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            int stage=0;
+            using var release = new ManualResetEventSlim(false);
+            var server = Task.Run(() =>
+            {
+                using var c=listener.AcceptTcpClient(); c.ReceiveTimeout=6000;
+                var stream=c.GetStream();
+                var session=LscMockHandshake(stream,key,0,true,true);
+                var first=LscMockReadDps(stream,session);
+                if(first.bytes.Length <= 13) throw new IOException("expected grouped render");
+                LscBadTag(stream,session,first.seq);
+                // No valid response yet: the client must issue a read-only query.
+                Tuya35Protocol.DecodedPacket probe;
+                do { probe=LscMockRead(stream,session); } while(probe.Command!=Tuya35Protocol.CmdDpQueryNew);
+                LscOkStatus(stream,session,probe.Sequence,probe.Command);
+                Volatile.Write(ref stage,1);
+                var next=LscMockReadDps(stream,session);
+                if(next.bytes.Length<=13) throw new IOException("isolated 914 downgraded the mode");
+                Volatile.Write(ref stage,2);
+                release.Wait(4000);
+            });
+            using (var output=new LscTuyaOutput(AuthSettings(port),(_,_)=>{}))
+            {
+                output.Start();
+                long end=Environment.TickCount64+10000;
+                while(Volatile.Read(ref stage)<2 && !server.IsCompleted && Environment.TickCount64<end)
+                {
+                    output.Offer(Volatile.Read(ref stage)==0?SolidEdge(255,0,0):SolidEdge(0,0,255));
+                    Thread.Sleep(25);
+                }
+                bool received=SpinWait.SpinUntil(() => {
+                    using var st=JsonDocument.Parse(StatusJson.Build(output.WriteStatus));
+                    return st.RootElement.GetProperty("sessionVerified").GetBoolean();
+                },1000);
+                using var status=JsonDocument.Parse(StatusJson.Build(output.WriteStatus));
+                var j=status.RootElement;
+                Check(Volatile.Read(ref stage)==2 && received && j.GetProperty("sessions").GetInt64()==1 &&
+                    j.GetProperty("sessionAuthErrors").GetInt32()==1 &&
+                    j.GetProperty("lateFinishAcks").GetInt32()==1 &&
+                    j.GetProperty("authRecoveries").GetInt32()==0 && !j.GetProperty("authSuspect").GetBoolean() &&
+                    !j.GetProperty("preciseFallback").GetBoolean(),
+                    "LSC loopback late ACK + isolated invalid tag + authenticated probe preserve one session and mode");
+                release.Set();
+                if(server.IsFaulted) Console.WriteLine(server.Exception?.GetBaseException().Message);
+            }
+            listener.Stop();
+        }
+
+        private static void LscAuthProbeTimeoutTest()
+        {
+            var key = Encoding.ASCII.GetBytes("0123456789abcdef");
+            var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            int stage=0;
+            using var release=new ManualResetEventSlim(false);
+            var server=Task.Run(() =>
+            {
+                using(var c=listener.AcceptTcpClient())
+                {
+                    c.ReceiveTimeout=8000;
+                    var stream=c.GetStream(); var session=LscMockHandshake(stream,key);
+                    var first=LscMockReadDps(stream,session);
+                    LscBadTag(stream,session,first.seq);
+                    Tuya35Protocol.DecodedPacket probe;
+                    do { probe=LscMockRead(stream,session); } while(probe.Command!=Tuya35Protocol.CmdDpQueryNew);
+                    // Never validate the session. TCP stays open until recovery.
+                    while(stream.ReadByte()!=-1) {}
+                    Volatile.Write(ref stage,1);
+                }
+                using(var c=listener.AcceptTcpClient())
+                {
+                    c.ReceiveTimeout=7000;
+                    var session=LscMockHandshake(c.GetStream(),key);
+                    var fresh=LscMockReadDps(c.GetStream(),session);
+                    if(fresh.bytes.Length<=13) throw new IOException("single 914 timeout downgraded the mode");
+                    Volatile.Write(ref stage,2); release.Wait(4000);
+                }
+            });
+            using(var output=new LscTuyaOutput(AuthSettings(port),(_,_)=>{}))
+            {
+                output.Start();
+                long end=Environment.TickCount64+14000;
+                while(Volatile.Read(ref stage)<2 && !server.IsCompleted && Environment.TickCount64<end)
+                {
+                    output.Offer(Volatile.Read(ref stage)==0?SolidEdge(255,0,0):SolidEdge(0,0,255));
+                    Thread.Sleep(25);
+                }
+                using var status=JsonDocument.Parse(StatusJson.Build(output.WriteStatus));
+                var j=status.RootElement;
+                Check(Volatile.Read(ref stage)==2 && j.GetProperty("sessions").GetInt64()==2 &&
+                    j.GetProperty("authRecoveries").GetInt32()==1 && !j.GetProperty("preciseFallback").GetBoolean() &&
+                    j.GetProperty("controlIntervalMs").GetInt32()==250,
+                    "LSC loopback single corrupt frame plus silent probe reconnects boundedly without pacing penalty");
+                release.Set();
+                if(server.IsFaulted) Console.WriteLine(server.Exception?.GetBaseException().Message);
+            }
+            listener.Stop();
+        }
+
+        private static void LscRepeatedAuthFailureFallbackTest()
+        {
+            var key = Encoding.ASCII.GetBytes("0123456789abcdef");
+            var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            int stage=0;
+            using var release=new ManualResetEventSlim(false);
+            var server=Task.Run(() =>
+            {
+                for(int i=0;i<2;i++)
+                    using(var c=listener.AcceptTcpClient())
+                    {
+                        c.ReceiveTimeout=7000;
+                        var stream=c.GetStream();
+                        var session=LscMockHandshake(stream,key);
+                        var first=LscMockReadDps(stream,session);
+                        if(first.bytes.Length<=13) throw new IOException("premature fallback");
+                        for(int k=0;k<3;k++) LscBadTag(stream,session,first.seq+(uint)k);
+                        while(stream.ReadByte()!=-1) {}
+                    }
+                using(var c=listener.AcceptTcpClient())
+                {
+                    c.ReceiveTimeout=7000;
+                    var session=LscMockHandshake(c.GetStream(),key);
+                    var first=LscMockReadDps(c.GetStream(),session);
+                    if(first.bytes.Length!=13 || first.bytes[11]!=129)
+                        throw new IOException("expected individual proven command format");
+                    Volatile.Write(ref stage,1); release.Wait(4000);
+                }
+            });
+            using(var output=new LscTuyaOutput(AuthSettings(port),(_,_)=>{}))
+            {
+                output.Start();
+                long end=Environment.TickCount64+14000;
+                while(Volatile.Read(ref stage)==0 && !server.IsCompleted && Environment.TickCount64<end)
+                { output.Offer(SolidEdge(255,0,0)); Thread.Sleep(25); }
+                using var status=JsonDocument.Parse(StatusJson.Build(output.WriteStatus));
+                var j=status.RootElement;
+                Check(Volatile.Read(ref stage)==1 && j.GetProperty("authRecoveries").GetInt32()==2 &&
+                    j.GetProperty("sessions").GetInt64()==3 && j.GetProperty("preciseFallback").GetBoolean() &&
+                    j.GetProperty("sessionAuthErrors").GetInt32()==6 && j.GetProperty("controlIntervalMs").GetInt32()==250,
+                    "LSC loopback two repeated grouped 914 outages -> precise fallback without slowing");
+                release.Set();
+                if(server.IsFaulted) Console.WriteLine(server.Exception?.GetBaseException().Message);
+            }
+            listener.Stop();
+        }
+
+        private static byte[] LscMockHandshake(NetworkStream stream, byte[] key, int delayMs = 0, bool lateFinish = false, bool extraNotification = false)
         {
             var first = LscMockRead(stream, key);
             if (first.Command != Tuya35Protocol.CmdSessKeyNegStart || first.Plaintext.Length != 16)
@@ -502,11 +719,13 @@ namespace Service
             Buffer.BlockCopy(Tuya35Crypto.HmacSha256(key, first.Plaintext), 0, body, 16, 32);
             var reply = Tuya35Protocol.EncodeFrameV35(key, first.Sequence, Tuya35Protocol.CmdSessKeyNegResp, body);
             if (delayMs > 0) Thread.Sleep(delayMs);
+            if (extraNotification) LscOkStatus(stream,key,first.Sequence,Tuya35Protocol.CmdStatus);
             stream.Write(reply, 0, reply.Length);
             var finish = LscMockRead(stream, key);
             if (finish.Command != Tuya35Protocol.CmdSessKeyNegFinish ||
                 !Tuya35Crypto.FixedTimeEquals(finish.Plaintext, Tuya35Crypto.HmacSha256(key, nonce)))
                 throw new IOException("bad session finish");
+            if (lateFinish) LscOkStatus(stream,key,finish.Sequence,Tuya35Protocol.CmdSessKeyNegFinish);
             return Tuya35Crypto.DeriveSessionKeyV35(key, first.Plaintext, nonce);
         }
 

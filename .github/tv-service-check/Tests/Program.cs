@@ -943,7 +943,7 @@ namespace Service
             {
                 lsc.Offer(DistinctFrame());
                 Write("status.lsc-adaptive.json", StatusJson.Build(w =>
-                    StatusJson.WriteService(w, "1.8.0", new CaptureStatus(), null, null, package,
+                    StatusJson.WriteService(w, "1.8.1", new CaptureStatus(), null, null, package,
                         null, lsc.WriteStatus)));
             }
             Write("status.waiting.json", ServiceText("1.2.0", new CaptureStatus(), esp32.WriteStatus, null, package));

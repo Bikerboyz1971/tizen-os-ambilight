@@ -314,16 +314,23 @@ export function Outputs(p: ScreenProps) {
 
   const f = (id: string) => p.active && current === id;
   const lscActive = lscRuntime && lscRuntime.enabled ? lscRuntime : null;
-  const lscTone = !lscActive ? 'off' : lscActive.sessionReady ? 'ok' : lscActive.lastError ? 'bad' : 'warn';
+  const lscTone = !lscActive ? 'off' : lscActive.authSuspect ? 'warn' : lscActive.sessionReady ? 'ok' : lscActive.lastError ? 'bad' : 'warn';
   const lscStateTitle = !lscActive
     ? 'Desactive'
     : lscActive.sessionReady
-      ? `Connecte · Session Tuya 3.5 active (${lscActive.endpoint})`
+      ? lscActive.authSuspect
+        ? `Verification 914 · Session (${lscActive.endpoint})`
+        : lscActive.sessionVerified === false
+          ? `Session negociee · retour non confirme (${lscActive.endpoint})`
+          : `Connecte · Session Tuya 3.5 active (${lscActive.endpoint})`
       : lscActive.connected
         ? `Negociation de session 3.5… (${lscActive.endpoint})`
         : `Hors ligne (${lscActive.endpoint})`;
   const adaptiveDiag = lscActive?.controlIntervalMs != null
     ? `Cadence : max ${(1000 / lscActive.controlIntervalMs).toFixed(1)} cmd/s · ${lscActive.sessions ?? 0} session(s) · Images : ${lscActive.autoActivate === false ? 'auto desactive' : lscActive.captureAgeMs == null ? 'en attente' : lscActive.captureAgeMs > 5000 ? 'sans nouvelle capture' : 'recues'} · Perimees : ${lscActive.staleFrames ?? 0}`
+    : null;
+  const authDiag = lscActive?.sessionAuthErrors != null
+    ? `914 session/negociation : ${lscActive.sessionAuthErrors}/${lscActive.handshakeAuthErrors ?? 0} · Reconn. 914 : ${lscActive.authRecoveries ?? 0} · ACK fin ignores : ${lscActive.lateFinishAcks ?? 0}${lscActive.preciseFallback ? ' · Mode effectif : Precis secours' : ''}`
     : null;
   const lscDiag = lscActive
     ? `Trames envoyees : ${lscActive.framesSent} · Commandes DPS 61 : ${lscActive.commandsSent} · Ignorees : ${lscActive.framesDropped} · Erreurs 904/905/914 : ${lscActive.err904} / ${lscActive.err905} / ${lscActive.err914}${lscActive.lastError ? ` · ${lscActive.lastError}` : ''}`
@@ -390,6 +397,7 @@ export function Outputs(p: ScreenProps) {
                 <span class={`out-conn-title tone-${lscTone}`}>{lscStateTitle}</span>
                 <span class="out-card-sub">{lscDiag}</span>
                 {adaptiveDiag && <span class="out-card-sub">{adaptiveDiag}</span>}
+                {authDiag && <span class="out-card-sub">{authDiag}</span>}
               </span>
             </div>
 

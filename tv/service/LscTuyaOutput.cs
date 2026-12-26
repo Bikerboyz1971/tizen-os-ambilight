@@ -22,6 +22,9 @@ namespace Service
         private const int SendTimeoutMs = 2000;
         private const int HandshakeTimeoutMs = 3000;
         private const int HeartbeatIntervalMs = 9000;
+        private const int ActiveHeartbeatIntervalMs = 15000;
+        private const int AuthProbeMinIntervalMs = 5000;
+        private const int LateFinishWindowMs = 2000;
         private const int HeartbeatReplyTimeoutMs = 4000;
         private const int HandoverQuietMs = 1000;
         // Only one LSC writer (including a connecting worker) may own a TCP session.
@@ -81,6 +84,17 @@ namespace Service
         private readonly int[][] _preciseGroups;
         private readonly int[][] _selectedGroups;
         private volatile bool _groupFallback;
+        private volatile string _groupFallbackReason;
+        private volatile bool _sessionVerified;
+        private volatile bool _authSuspect;
+        private int _sessionAuthErrors;
+        private int _handshakeAuthErrors;
+        private int _authRecoveries;
+        private int _lateFinishAcks;
+        private bool _lateFinishSeen;
+        private long _lastAuthProbeAt;
+        private readonly SessionAuthGuard _authGuard = new SessionAuthGuard();
+        private readonly GroupAuthGuard _groupAuthGuard = new GroupAuthGuard();
         private bool _groupSent;
         private int[] _waitingCycles;
         private long _sessionReadyAt;
@@ -163,13 +177,20 @@ namespace Service
             w.WriteNumber("err904", Volatile.Read(ref _err904));
             w.WriteNumber("err905", Volatile.Read(ref _err905));
             w.WriteNumber("err914", Volatile.Read(ref _err914));
+            w.WriteNumber("sessionAuthErrors", Volatile.Read(ref _sessionAuthErrors));
+            w.WriteNumber("handshakeAuthErrors", Volatile.Read(ref _handshakeAuthErrors));
+            w.WriteNumber("authRecoveries", Volatile.Read(ref _authRecoveries));
+            w.WriteNumber("lateFinishAcks", Volatile.Read(ref _lateFinishAcks));
+            w.WriteBoolean("sessionVerified", _sessionVerified);
+            w.WriteBoolean("authSuspect", _authSuspect);
+            w.WriteBoolean("preciseFallback", _groupFallback);
             w.WriteNumber("controlIntervalMs", _pacing.IntervalMs);
             w.WriteNumber("sessions", Interlocked.Read(ref _sessions));
             w.WriteNumber("staleFrames", Interlocked.Read(ref _staleFrames));
             long captureAt = Interlocked.Read(ref _lastCaptureAt);
             if (captureAt >= 0) w.WriteNumber("captureAgeMs", Math.Max(0, Environment.TickCount64 - captureAt));
             w.WriteBoolean("autoActivate", _settings.AutoActivate);
-            w.WriteString("lastError", _groupFallback ? "Repli Precise (commande groupee refusee). " + (_lastError ?? "") : _lastError);
+            w.WriteString("lastError", _groupFallback ? "Repli Precis (" + (_groupFallbackReason ?? "securite") + "). " + (_lastError ?? "") : _lastError);
             w.WriteEndObject();
         }
 
@@ -241,16 +262,32 @@ namespace Service
                     if (!_sessionReady) continue;
 
                     long now = Environment.TickCount64;
-                    if (now - _sessionReadyAt >= 10000) _backoffMs = 1000;
+                    if (!_authSuspect && now - _sessionReadyAt >= 30000) _backoffMs = 1000;
+                    if (_authGuard.Expired(now))
+                    {
+                        RecoverAuthSession("Pas de reponse authentifiee apres une erreur 914.");
+                        continue;
+                    }
+                    // One read-only, encrypted query to check the session after a
+                    // bad frame. A valid reply, even an unsupported-command reply,
+                    // proves the current session key works; no plaintext is trusted.
+                    if (_authGuard.Pending && !_authGuard.Probed &&
+                        now - _lastAuthProbeAt >= AuthProbeMinIntervalMs)
+                    {
+                        SendFrame(_sessionKey, Tuya35Protocol.CmdDpQueryNew, ReadOnlySpan<byte>.Empty);
+                        _authGuard.MarkProbed();
+                        _lastAuthProbeAt = Environment.TickCount64;
+                    }
                     // Only require a heartbeat reply once this controller has demonstrated
                     // that it sends one; some Tuya variants intentionally omit acknowledgements.
                     if (_heartbeatOutstanding && now - _heartbeatSentAt >= HeartbeatReplyTimeoutMs)
                     {
                         _heartbeatOutstanding = false;
-                        if (_heartbeatReplyObserved && _lastAuthenticatedRxAt < _heartbeatSentAt)
+                        if (!_authSuspect && _heartbeatReplyObserved && _lastAuthenticatedRxAt < _heartbeatSentAt)
                             throw new TimeoutException("Session silencieuse apres heartbeat (905).");
                     }
-                    if (!_heartbeatOutstanding && (testRequested || now - lastHeartbeatAt >= HeartbeatIntervalMs))
+                    if (!_authSuspect && !_heartbeatOutstanding &&
+                        (testRequested || HeartbeatDue(now, lastHeartbeatAt, _lastControlAt)))
                     {
                         SendFrame(_sessionKey, Tuya35Protocol.CmdHeartbeat, ReadOnlySpan<byte>.Empty);
                         _heartbeatSentAt = Environment.TickCount64;
@@ -299,13 +336,15 @@ namespace Service
                 {
                     if (token.IsCancellationRequested) break;
                     Interlocked.Increment(ref _err905);
-                    FailAndBackoff(905, $"Erreur reseau TCP (905): {sex.SocketErrorCode}");
+                    if (_authSuspect) RecoverAuthSession("914 suivie d'une fermeture TCP.");
+                    else FailAndBackoff(905, $"Erreur reseau TCP (905): {sex.SocketErrorCode}");
                 }
                 catch (TimeoutException tex)
                 {
                     if (token.IsCancellationRequested) break;
                     Interlocked.Increment(ref _err905);
-                    FailAndBackoff(905, $"Delai expire (905): {tex.Message}");
+                    if (_authSuspect) RecoverAuthSession("914 suivie d'un delai TCP expire.");
+                    else FailAndBackoff(905, $"Delai expire (905): {tex.Message}");
                 }
                 catch (Exception ex)
                 {
@@ -395,6 +434,11 @@ namespace Service
             _cts.Token.ThrowIfCancellationRequested();
             _heartbeatOutstanding = false;
             _lastAuthenticatedRxAt = 0;
+            _authGuard.Reset();
+            _authSuspect = false;
+            _sessionVerified = false;
+            _lateFinishSeen = false;
+            _lastAuthProbeAt = Environment.TickCount64 - AuthProbeMinIntervalMs;
             _pacing.SessionStarted(Environment.TickCount64);
             Interlocked.Increment(ref _sessions);
             _sessionReady = true;
@@ -422,6 +466,7 @@ namespace Service
         private void Handle914Lockout(string message)
         {
             CloseSocket();
+            Interlocked.Increment(ref _handshakeAuthErrors);
             Interlocked.Increment(ref _sendErrors);
             _lastError = message;
             int c = Interlocked.Increment(ref _consecutive914);
@@ -578,9 +623,10 @@ namespace Service
             return Convert.ToBase64String(Tuya35Protocol.BuildGroupedSegmentPayloadBytes(indices, h, s, v));
         }
 
-        private void DisableGroupedAfterError()
+        private void DisableGroupedAfterError(string reason = "commande groupee refusee")
         {
             if (!_groupSent || _groupFallback) return;
+            _groupFallbackReason = reason;
             _groupFallback = true;
             _lastSentRgb = null;
             _smoothRgb = null;
@@ -614,7 +660,7 @@ namespace Service
                 _pacing.ControlWritten(_lastControlAt, _lastControlAt - writeStarted);
                 if (_pacing.IntervalMs != before)
                 {
-                    if (_pacing.IntervalMs < before) _lastError = null;
+                    if (_pacing.IntervalMs < before && !_authSuspect) _lastError = null;
                     _log("LscTuyaAdaptive", Invariant($"intervalMs={_pacing.IntervalMs} writeMs={_lastControlAt - writeStarted}"));
                 }
             }
@@ -622,30 +668,51 @@ namespace Service
 
         private Tuya35Protocol.DecodedPacket WaitHandshakePacket(Socket sock, byte[] key, int timeoutMs, out int errCode, out string errDetail)
         {
-            errCode = Tuya35Protocol.ErrNone;
-            errDetail = null;
+            errCode = Tuya35Protocol.ErrOffline;
+            errDetail = "Delai de reponse handshake 0x04 depasse (905).";
             long deadline = Environment.TickCount64 + timeoutMs;
-
-            while (Environment.TickCount64 < deadline)
+            int unexpected = 0;
+            bool failedAuth = false;
+            while (Environment.TickCount64 < deadline && unexpected < 8)
             {
-                if (Tuya35Protocol.TryDecodeFrameV35(_rxBuf, ref _rxLen, key, out var pkt, out errCode, out errDetail))
-                    return pkt;
+                if (Tuya35Protocol.TryDecodeFrameV35(_rxBuf, ref _rxLen, key, out var pkt,
+                    out int err, out string detail, out var reject, null))
+                {
+                    if (pkt != null && pkt.Command == Tuya35Protocol.CmdSessKeyNegResp)
+                    {
+                        errCode = Tuya35Protocol.ErrNone;
+                        errDetail = null;
+                        return pkt;
+                    }
+                    // Only an unauthenticated response identified as 0x04 is
+                    // evidence to classify a failed negotiation as 914.
+                    if (err == Tuya35Protocol.ErrKeyVer && reject?.Command == Tuya35Protocol.CmdSessKeyNegResp)
+                    {
+                        failedAuth = true;
+                        errCode = err;
+                        errDetail = detail;
+                    }
+                    else if (!failedAuth && err == Tuya35Protocol.ErrPayload)
+                    {
+                        errCode = err;
+                        errDetail = detail;
+                    }
+                    unexpected++;
+                    continue;
+                }
 
                 if (_rxLen >= _rxBuf.Length) _rxLen = 0;
                 _cts.Token.ThrowIfCancellationRequested();
                 int remaining = (int)Math.Max(1, deadline - Environment.TickCount64);
                 sock.ReceiveTimeout = remaining;
-                int n = sock.Receive(_rxBuf, _rxLen, _rxBuf.Length - _rxLen, SocketFlags.None);
-                if (n <= 0)
-                {
-                    errCode = Tuya35Protocol.ErrOffline;
-                    errDetail = "Connexion fermee par le boitier LSC (905).";
-                    return null;
-                }
+                int n;
+                try { n = sock.Receive(_rxBuf, _rxLen, _rxBuf.Length - _rxLen, SocketFlags.None); }
+                catch (SocketException ex) when (ex.SocketErrorCode == SocketError.TimedOut ||
+                                                ex.SocketErrorCode == SocketError.WouldBlock)
+                { break; }
+                if (n <= 0) break;
                 _rxLen += n;
             }
-            errCode = Tuya35Protocol.ErrOffline;
-            errDetail = "Delai de reponse handshake 0x04 depasse (905).";
             return null;
         }
 
@@ -657,7 +724,8 @@ namespace Service
             for (int budget = 32; budget > 0; budget--)
             {
                 _cts.Token.ThrowIfCancellationRequested();
-                if (Tuya35Protocol.TryDecodeFrameV35(_rxBuf, ref _rxLen, key, out var pkt, out int err, out string detail))
+                if (Tuya35Protocol.TryDecodeFrameV35(_rxBuf, ref _rxLen, key, out var pkt, out int err, out string detail,
+                    out var rejected, _localKeyBytes))
                 {
                     if (err == Tuya35Protocol.ErrPayload)
                     {
@@ -667,14 +735,45 @@ namespace Service
                     }
                     else if (err == Tuya35Protocol.ErrKeyVer)
                     {
+                        long now = Environment.TickCount64;
+                        // Some variants may send their final negotiation ACK using
+                        // the local key. It is authenticated locally, but never
+                        // accepted as a session packet or a proof of liveness.
+                        if (!_lateFinishSeen && rejected?.LocalFinishAck == true &&
+                            now - _sessionReadyAt <= LateFinishWindowMs)
+                        {
+                            _lateFinishSeen = true;
+                            Interlocked.Increment(ref _lateFinishAcks);
+                            _log("LscTuyaLateFinish", "ACK 0x05 cle locale ignore; session inchangee.");
+                            continue;
+                        }
                         Interlocked.Increment(ref _err914);
-                        // Established session key failure: renegotiate, not a local-key lockout.
-                        FailAndBackoff(914, detail ?? "Session Tuya 3.5 desynchronisee (914).");
-                        return;
+                        Interlocked.Increment(ref _sessionAuthErrors);
+                        _authSuspect = true;
+                        _lastError = "914 : verification de la session en cours.";
+                        string tag = rejected == null ? "unknown" :
+                            Invariant($"cmd=0x{rejected.Command:X2} localAuth={rejected.LocalKeyAuthenticated}");
+                        _log("LscTuyaSessionAuth", Invariant($"{tag} (entete non fiable si localAuth=false)"));
+                        if (_authGuard.Reject(now))
+                        {
+                            RecoverAuthSession("914 : trois trames invalides consecutives.");
+                            return;
+                        }
+                        // Isolated invalid ciphertext is discarded; do not close a
+                        // healthy session before a bounded cryptographic check.
+                        continue;
                     }
                     else if (pkt != null)
                     {
                         _lastAuthenticatedRxAt = Environment.TickCount64;
+                        _sessionVerified = true;
+                        if (_authGuard.Pending)
+                        {
+                            _authGuard.Reset();
+                            _authSuspect = false;
+                            _lastError = null;
+                            _log("LscTuyaSessionVerified", "Session confirmee; aucune reconnexion requise.");
+                        }
                         if (pkt.Command == Tuya35Protocol.CmdHeartbeat && (!pkt.ReturnCode.HasValue || pkt.ReturnCode.Value == 0))
                         {
                             _heartbeatReplyObserved = true;
@@ -683,8 +782,11 @@ namespace Service
                         if (pkt.ReturnCode is uint rc && rc != 0)
                         {
                             Interlocked.Increment(ref _err904);
-                            ThrottleOnProtocolError(904, Invariant($"Code retour boitier non nul ({rc})."),
-                                pkt.Command == Tuya35Protocol.CmdControlNew);
+                            // A rejected read-only verification query still authenticates
+                            // the session. It cannot prove a rendering command failed.
+                            if (pkt.Command == Tuya35Protocol.CmdControlNew)
+                                ThrottleOnProtocolError(904, Invariant($"Code retour boitier non nul ({rc})."), true);
+                            else _log("LscTuyaReply", Invariant($"cmd=0x{pkt.Command:X2} code={rc}"));
                         }
                     }
                     continue;
@@ -857,12 +959,66 @@ namespace Service
             return (byte)(sum / count);
         }
 
+        // Heartbeat when idle; while controls already flow, reduce extra traffic.
+        internal static bool HeartbeatDue(long now, long lastHeartbeatAt, long lastControlAt)
+        {
+            bool active = now - lastControlAt < HeartbeatIntervalMs;
+            return now - lastHeartbeatAt >= (active ? ActiveHeartbeatIntervalMs : HeartbeatIntervalMs);
+        }
+
+        internal sealed class SessionAuthGuard
+        {
+            private int _consecutive;
+            private long _firstAt;
+            public bool Pending => _consecutive > 0;
+            public bool Probed { get; private set; }
+
+            public bool Reject(long now)
+            {
+                if (!Pending) _firstAt = now;
+                return ++_consecutive >= 3;
+            }
+
+            public bool Expired(long now) => Pending && now - _firstAt >= 4000;
+            public void MarkProbed() => Probed = true;
+            public void Reset() { _consecutive = 0; _firstAt = 0; Probed = false; }
+        }
+
+        internal sealed class GroupAuthGuard
+        {
+            private int _failures;
+            private long _lastFailure;
+            public bool SessionFailed(long now, bool sentGrouped)
+            {
+                if (!sentGrouped) return false;
+                if (_failures == 0 || now - _lastFailure > 600000) _failures = 0;
+                _lastFailure = now;
+                return ++_failures >= 2;
+            }
+        }
+
+        private void RecoverAuthSession(string reason)
+        {
+            Interlocked.Increment(ref _authRecoveries);
+            // After repeated 914-driven reconnects following grouped writes, use
+            // the individually addressed DPS61 format validated on this device.
+            // Network outages alone never change the mode.
+            if (!_groupFallback && _groupAuthGuard.SessionFailed(Environment.TickCount64, _groupSent))
+            {
+                DisableGroupedAfterError("914 repetee apres envois groupes");
+                _backoffMs = 1000;
+            }
+            FailAndBackoff(914, reason);
+        }
+
         private void FailAndBackoff(int code, string reason)
         {
             // A transport failure does not invalidate the selected color mode.
             CloseSocket();
             // Keep the learned slowdown across re-negotiation.
-            _pacing.Pressure(Environment.TickCount64);
+            // Authentication failures are not evidence of congestion. Do not
+            // ratchet the rendering rate down on every cryptographic recovery.
+            if (code != 914) _pacing.Pressure(Environment.TickCount64);
             Interlocked.Increment(ref _sendErrors);
             _lastError = reason;
             int wait = _backoffMs;
@@ -875,6 +1031,8 @@ namespace Service
         {
             _connected = false;
             _sessionReady = false;
+            _sessionVerified = false;
+            _authSuspect = false;
             _sessionKey = null;
             var sock = Interlocked.Exchange(ref _socket, null);
             if (sock == null) return;
