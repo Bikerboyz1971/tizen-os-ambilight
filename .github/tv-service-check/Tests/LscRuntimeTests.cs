@@ -42,6 +42,74 @@ namespace Service
             var candidates = new List<(int zoneIndex, int delta, byte r, byte g, byte b, int age)> { (0, 200, 0,0,0,1), (1, 100,0,0,0,8) };
             Check(LscTuyaOutput.SelectZone(candidates).zoneIndex == 1, "LSC older change cannot starve");
 
+            // PPI three-side capture must preserve the frame layout and all LSC colors.
+            // Synthetic values for each physical position represent native pixel returns.
+            foreach (var size in new[] {(h:4, v:3), (h:5, v:2), (h:1, v:1), (h:8, v:5)})
+            {
+                int h = size.h, v = size.v;
+                var all = Capture.MeasurementIndices(h, v, false);
+                var three = Capture.MeasurementIndices(h, v, true);
+                bool valid = all.Length == 2*(h+v) && three.Length == h+2*v;
+                var full = new byte[all.Length*3];
+                var partial = new byte[full.Length];
+                foreach (int i in all)
+                    for (int c = 0; c < 3; c++) full[i*3+c] = (byte)(13+i*5+c);
+                foreach (int i in three)
+                {
+                    valid &= i < h+v || i >= 2*h+v;
+                    Array.Copy(full,i*3,partial,i*3,3);
+                }
+                var fourFrame = new EdgeFrame(h,v,full);
+                var threeFrame = new EdgeFrame(h,v,partial,false);
+                foreach (bool clockwise in new[] {true,false})
+                    foreach (int offset in new[] {0,3,-2})
+                    {
+                        var a = LscTuyaOutput.MapEdgesToZones(fourFrame,20,clockwise,offset);
+                        var b = LscTuyaOutput.MapEdgesToZones(threeFrame,20,clockwise,offset);
+                        valid &= a.AsSpan().SequenceEqual(b);
+                    }
+                Check(valid && fourFrame.HasBottom && !threeFrame.HasBottom, $"LSC three-edge PPI layout and RGB equality H={h} V={v}");
+            }
+            Check(Capture.MeasurementIndices(4,3,true).Length == 10 &&
+                  Capture.MeasurementIndices(4,3,false).Length == 14, "LSC S95C: 5 batches instead of 7 with 2 slots");
+
+            // Run the real measurement loop with a fake 2-slot PPI. Switch from four
+            // sides to three and back while it is running; assert exact reads, pixels
+            // and flags. No native library or hardware is needed.
+            using (var stop = new CancellationTokenSource())
+            {
+                var coords = new (int x, int y)[14];
+                for (int i = 0; i < coords.Length; i++) coords[i] = (i, i+100);
+                var programmed = new int[2];
+                var reads = new List<int>();
+                var snapshots = new List<EdgeFrame>();
+                var readCounts = new List<int>();
+                bool omit = false;
+                int Set(int slot, int x, int y) { programmed[slot] = x; return y == x+100 ? 0 : -1; }
+                int Get(int slot, out Capture.VEPPIRgbMeasure m)
+                {
+                    int i = programmed[slot]; reads.Add(i);
+                    m = new Capture.VEPPIRgbMeasure { mean_R=(i+1)*4, mean_G=(i+2)*4, mean_B=(i+3)*4 };
+                    return 0;
+                }
+                Capture.RunMeasurementLoop(4,3,coords,2,Set,Get,frame =>
+                {
+                    snapshots.Add(frame);
+                    readCounts.Add(reads.Count);
+                    var plan = Capture.MeasurementIndices(4,3,omit);
+                    Check(reads.ToArray().AsSpan().SequenceEqual(plan), "PPI native read order equals active plan");
+                    reads.Clear();
+                    omit = !omit;
+                    if (snapshots.Count == 3) stop.Cancel();
+                }, (_,_) => {}, new CaptureStatus(), () => 0, 0, stop.Token, () => omit);
+                Check(readCounts.Count == 3 && readCounts[0] == 14 && readCounts[1] == 10 && readCounts[2] == 14,
+                    "PPI live output change measures 14 -> 10 -> 14 points");
+                Check(snapshots[0].HasBottom && !snapshots[1].HasBottom && snapshots[2].HasBottom &&
+                    snapshots[0].Rgb.AsSpan().SequenceEqual(snapshots[2].Rgb), "PPI full frame restored without stale bottom");
+                Check(LscTuyaOutput.MapEdgesToZones(snapshots[0],20,false,0).AsSpan().SequenceEqual(
+                    LscTuyaOutput.MapEdgesToZones(snapshots[1],20,false,0)), "PPI actual three-side loop preserves LSC RGB");
+            }
+
             // Grouping geometry: partition every actual segment once, even reversed/offset.
             foreach (int mode in new[] {3,6})
             {

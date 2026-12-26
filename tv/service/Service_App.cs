@@ -123,7 +123,8 @@ namespace Service
             SendLog("CaptureBackend", $"mode={mode}");
             Action<string, string> log = (e, d) => SendLog(e, d);
             var sources = CaptureSources.ForMode(mode,
-                new PpiSource((e, d) => SendLog(e, $"source={CaptureSources.Ppi} {d}"), () => _captureSettings.DelayMs),
+                new PpiSource((e, d) => SendLog(e, $"source={CaptureSources.Ppi} {d}"), () => _captureSettings.DelayMs,
+                    () => _lscTuya != null && _esp32 == null && _hyperHdr == null),
                 new VideoPlaneSource(DirectoryInfo.Resource, new CrashGuard(Path.Combine(DirectoryInfo.Data, Config.VideoPlaneGuardFile), _version),
                     _feed.SinkFor(CaptureSources.VideoPlane, VideoPlaneSource.FrameStaleMs),
                     (e, d) => SendLog(e, $"source={CaptureSources.VideoPlane} {d}")),
@@ -193,8 +194,13 @@ namespace Service
 
         private void OnFrame(EdgeFrame frame)
         {
-            _esp32?.Send(frame);
-            if (_hyperHdr != null) _feed.OnEdges(frame, _capture?.Chosen);
+            // An output can be enabled during a partial PPI frame. Never send
+            // that frame to a four-sided consumer; the next capture restores all edges.
+            if (frame.HasBottom)
+            {
+                _esp32?.Send(frame);
+                if (_hyperHdr != null) _feed.OnEdges(frame, _capture?.Chosen);
+            }
             _lscTuya?.Offer(frame);
         }
 

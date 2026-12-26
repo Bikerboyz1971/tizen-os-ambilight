@@ -15,8 +15,10 @@ namespace Service
         public int H { get; }
         public int V { get; }
         public byte[] Rgb { get; }
+        // False only for a PPI capture dedicated to a three-sided LSC strip.
+        public bool HasBottom { get; }
 
-        public EdgeFrame(int h, int v, byte[] rgb)
+        public EdgeFrame(int h, int v, byte[] rgb, bool hasBottom = true)
         {
             if (h < 1 || v < 1) throw new ArgumentOutOfRangeException(nameof(h), "need at least one sample per edge");
             if (rgb == null || rgb.Length != 2 * (h + v) * 3)
@@ -24,6 +26,7 @@ namespace Service
             H = h;
             V = v;
             Rgb = rgb;
+            HasBottom = hasBottom;
         }
 
         public int TopOffset    => 0;

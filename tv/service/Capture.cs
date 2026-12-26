@@ -68,7 +68,7 @@ namespace Service
         }
 
         [StructLayout(LayoutKind.Sequential)]
-        struct VEPPIRgbMeasure
+        internal struct VEPPIRgbMeasure
         {
             public int mean_R;
             public int mean_G;
@@ -80,10 +80,10 @@ namespace Service
         delegate int GetConditionFunc(out VEPPIRgbMeasureInfo info);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-        delegate int SetPositionFunc(int idx, int x, int y);
+        internal delegate int SetPositionFunc(int idx, int x, int y);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-        delegate int GetPixelFunc(int idx, out VEPPIRgbMeasure info);
+        internal delegate int GetPixelFunc(int idx, out VEPPIRgbMeasure info);
 
         #endregion
 
@@ -94,7 +94,7 @@ namespace Service
         // this thread); onFrame must not block. Progress and failures also go to status, for
         // the launcher's status panel. delayMs is read before every frame, so a new delay
         // (set-capture) applies from the next frame without re-initialising.
-        public static bool Run(Action<EdgeFrame> onFrame, Action<string, string> log, CaptureStatus status, Func<int> delayMs, CancellationToken token)
+        public static bool Run(Action<EdgeFrame> onFrame, Action<string, string> log, CaptureStatus status, Func<int> delayMs, CancellationToken token, Func<bool> skipBottom = null)
         {
             lock (_runLock)
             {
@@ -180,93 +180,135 @@ namespace Service
                     positions[idx++] = (Clamp(insetX, 0, fullW - captW), Clamp(y, 0, fullH - captH));
                 }
 
-                int numBatches = (totalPoints + blocksPerCycle - 1) / blocksPerCycle;
-
-                log("CaptureReady", Invariant($"points={totalPoints} h={hCount} v={vCount} batches={numBatches} blocksPerCycle={blocksPerCycle} delay={delay}ms"));
-
-                byte[] colors = new byte[totalPoints * 3];
-                EdgeFrame frame = null;   // the last frame handed out
-                int frameCount = 0;
-                var sw = System.Diagnostics.Stopwatch.StartNew();
-
-                // Prime: set first batch positions
-                int firstBatchSize = Math.Min(blocksPerCycle, totalPoints);
-                for (int i = 0; i < firstBatchSize; i++)
-                {
-                    setPosition(i, positions[i].x, positions[i].y);
-                }
-                if (delay > 0) Thread.Sleep(delay);
-
-                while (!token.IsCancellationRequested)
-                {
-                    int nextDelay = delayMs();
-                    if (nextDelay != delay)
-                    {
-                        log("CaptureDelay", Invariant($"{delay}ms -> {nextDelay}ms"));
-                        delay = nextDelay;
-                        status.Delay(delay);
-                    }
-                    long frameStart = sw.ElapsedMilliseconds;
-                    int badReads = 0, lastBadRet = 0;
-
-                    for (int batchIdx = 0; batchIdx < numBatches; batchIdx++)
-                    {
-                        if (token.IsCancellationRequested) break;
-
-                        int curStart = batchIdx * blocksPerCycle;
-                        int curSize = Math.Min(blocksPerCycle, totalPoints - curStart);
-
-                        for (int i = 0; i < curSize; i++)
-                        {
-                            ret = getPixel(i, out VEPPIRgbMeasure rgb);
-                            int ci = (curStart + i) * 3;
-                            if (ret == 0)
-                            {
-                                // HW API returns 10-bit values (0–1023), scale to 8-bit
-                                colors[ci]     = (byte)(Clamp(rgb.mean_R, 0, 1023) >> 2);
-                                colors[ci + 1] = (byte)(Clamp(rgb.mean_G, 0, 1023) >> 2);
-                                colors[ci + 2] = (byte)(Clamp(rgb.mean_B, 0, 1023) >> 2);
-                            }
-                            else
-                            {
-                                badReads++;   // the sample keeps its previous color
-                                lastBadRet = ret;
-                            }
-                        }
-
-                        int nextBatchIdx = (batchIdx + 1) % numBatches;
-                        int nextStart = nextBatchIdx * blocksPerCycle;
-                        int nextSize = Math.Min(blocksPerCycle, totalPoints - nextStart);
-                        for (int i = 0; i < nextSize; i++)
-                        {
-                            setPosition(i, positions[nextStart + i].x, positions[nextStart + i].y);
-                        }
-
-                        if (delay > 0) Thread.Sleep(delay);
-                    }
-
-                    frameCount++;
-                    if (token.IsCancellationRequested) break;
-                    // Outputs and the status may keep the frame they are given, so a frame is never
-                    // changed once handed out. A new one is made only when the colors changed;
-                    // a still picture keeps handing out the same, unchanged frame.
-                    if (frame == null || !colors.AsSpan().SequenceEqual(frame.Rgb))
-                        frame = new EdgeFrame(hCount, vCount, (byte[])colors.Clone());
-                    long actualMs = sw.ElapsedMilliseconds - frameStart;
-                    status.Frame(frame, (int)actualMs, totalPoints, badReads, lastBadRet);
-                    onFrame(frame);
-
-                    if (frameCount % 200 == 1)
-                    {
-                        var c = frame.Rgb;
-                        int t = frame.TopOffset, r = frame.RightOffset, l = frame.LeftOffset;
-                        log("Frame", Invariant($"#{frameCount} {(actualMs > 0 ? 1000 / actualMs : 999)}fps p0=({c[t]},{c[t + 1]},{c[t + 2]})"));
-                        log("SideColors", Invariant($"right[0]=({c[r]},{c[r + 1]},{c[r + 2]}) left[0]=({c[l]},{c[l + 1]},{c[l + 2]})"));
-                    }
-                }
-
+                RunMeasurementLoop(hCount, vCount, positions, blocksPerCycle, setPosition, getPixel,
+                    onFrame, log, status, delayMs, delay, token, skipBottom);
                 return true; // clean stop: token cancelled
             }
+        }
+
+        // Native-independent measurement loop: the hardware delegates are injected
+        // so the test exercises the same position programming and reads as the TV.
+        internal static void RunMeasurementLoop(int hCount, int vCount, (int x, int y)[] positions,
+            int blocksPerCycle, SetPositionFunc setPosition, GetPixelFunc getPixel, Action<EdgeFrame> onFrame,
+            Action<string,string> log, CaptureStatus status, Func<int> delayMs, int delay, CancellationToken token,
+            Func<bool> skipBottom)
+        {
+            int totalPoints = positions.Length;
+            int ret;
+            bool omitBottom = skipBottom?.Invoke() == true;
+            int[] active = MeasurementIndices(hCount, vCount, omitBottom);
+            int numBatches = (active.Length + blocksPerCycle - 1) / blocksPerCycle;
+
+            log("CaptureReady", Invariant($"points={active.Length} h={hCount} v={vCount} batches={numBatches} blocksPerCycle={blocksPerCycle} delay={delay}ms"));
+
+            byte[] colors = new byte[totalPoints * 3];
+            EdgeFrame frame = null;   // the last frame handed out
+            int frameCount = 0;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+
+            // Prime: set first batch positions
+            int firstBatchSize = Math.Min(blocksPerCycle, active.Length);
+            for (int i = 0; i < firstBatchSize; i++)
+            {
+                setPosition(i, positions[active[i]].x, positions[active[i]].y);
+            }
+            if (delay > 0) Thread.Sleep(delay);
+
+            while (!token.IsCancellationRequested)
+            {
+                int nextDelay = delayMs();
+                if (nextDelay != delay)
+                {
+                    log("CaptureDelay", Invariant($"{delay}ms -> {nextDelay}ms"));
+                    delay = nextDelay;
+                    status.Delay(delay);
+                }
+                // Output selection can change live. The first batch was pre-programmed
+                // for the previous plan, so re-prime on a plan transition only.
+                bool nextOmit = skipBottom?.Invoke() == true;
+                if (nextOmit != omitBottom)
+                {
+                    omitBottom = nextOmit;
+                    active = MeasurementIndices(hCount, vCount, omitBottom);
+                    numBatches = (active.Length + blocksPerCycle - 1) / blocksPerCycle;
+                    // In either direction, never publish old bottom colors as fresh.
+                    Array.Clear(colors, (hCount + vCount) * 3, hCount * 3);
+                    for (int i = 0; i < Math.Min(blocksPerCycle, active.Length); i++)
+                        setPosition(i, positions[active[i]].x, positions[active[i]].y);
+                    if (delay > 0) Thread.Sleep(delay);
+                    log("CapturePoints", Invariant($"points={active.Length} batches={numBatches}"));
+                }
+                long frameStart = sw.ElapsedMilliseconds;
+                int badReads = 0, lastBadRet = 0;
+
+                for (int batchIdx = 0; batchIdx < numBatches; batchIdx++)
+                {
+                    if (token.IsCancellationRequested) break;
+
+                    int curStart = batchIdx * blocksPerCycle;
+                    int curSize = Math.Min(blocksPerCycle, active.Length - curStart);
+
+                    for (int i = 0; i < curSize; i++)
+                    {
+                        ret = getPixel(i, out VEPPIRgbMeasure rgb);
+                        int ci = active[curStart + i] * 3;
+                        if (ret == 0)
+                        {
+                            // HW API returns 10-bit values (0–1023), scale to 8-bit
+                            colors[ci]     = (byte)(Clamp(rgb.mean_R, 0, 1023) >> 2);
+                            colors[ci + 1] = (byte)(Clamp(rgb.mean_G, 0, 1023) >> 2);
+                            colors[ci + 2] = (byte)(Clamp(rgb.mean_B, 0, 1023) >> 2);
+                        }
+                        else
+                        {
+                            badReads++;   // the sample keeps its previous color
+                            lastBadRet = ret;
+                        }
+                    }
+
+                    int nextBatchIdx = (batchIdx + 1) % numBatches;
+                    int nextStart = nextBatchIdx * blocksPerCycle;
+                    int nextSize = Math.Min(blocksPerCycle, active.Length - nextStart);
+                    for (int i = 0; i < nextSize; i++)
+                    {
+                        setPosition(i, positions[active[nextStart + i]].x, positions[active[nextStart + i]].y);
+                    }
+
+                    if (delay > 0) Thread.Sleep(delay);
+                }
+
+                frameCount++;
+                if (token.IsCancellationRequested) break;
+                // Outputs and the status may keep the frame they are given, so a frame is never
+                // changed once handed out. A new one is made only when the colors changed;
+                // a still picture keeps handing out the same, unchanged frame.
+                if (frame == null || frame.HasBottom == omitBottom || !colors.AsSpan().SequenceEqual(frame.Rgb))
+                    frame = new EdgeFrame(hCount, vCount, (byte[])colors.Clone(), !omitBottom);
+                long actualMs = sw.ElapsedMilliseconds - frameStart;
+                status.Frame(frame, (int)actualMs, active.Length, badReads, lastBadRet);
+                onFrame(frame);
+
+                if (frameCount % 200 == 1)
+                {
+                    var c = frame.Rgb;
+                    int t = frame.TopOffset, r = frame.RightOffset, l = frame.LeftOffset;
+                    log("Frame", Invariant($"#{frameCount} {(actualMs > 0 ? 1000 / actualMs : 999)}fps p0=({c[t]},{c[t + 1]},{c[t + 2]})"));
+                    log("SideColors", Invariant($"right[0]=({c[r]},{c[r + 1]},{c[r + 2]}) left[0]=({c[l]},{c[l + 1]},{c[l + 2]})"));
+                }
+            }
+
+        }
+
+        internal static int[] MeasurementIndices(int h, int v, bool omitBottom)
+        {
+            // Keep the original frame layout and original point order. Only skip
+            // the bottom measurements, not the storage or offsets of the other sides.
+            int[] indices = new int[omitBottom ? h + 2 * v : 2 * (h + v)];
+            int cursor = 0;
+            for (int i = 0; i < 2 * (h + v); i++)
+                if (!omitBottom || i < h + v || i >= 2 * h + v)
+                    indices[cursor++] = i;
+            return indices;
         }
 
         static int Clamp(int val, int min, int max)

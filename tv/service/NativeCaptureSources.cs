@@ -8,12 +8,14 @@ namespace Service
     {
         private readonly Action<string, string> _log;
         private readonly Func<int> _delayMs;
+        private readonly Func<bool> _skipBottom;
 
         // delayMs: the capture delay in use (set-capture), read before every frame.
-        public PpiSource(Action<string, string> log, Func<int> delayMs)
+        public PpiSource(Action<string, string> log, Func<int> delayMs, Func<bool> skipBottom = null)
         {
             _log = log;
             _delayMs = delayMs;
+            _skipBottom = skipBottom;
         }
 
         public string Name => CaptureSources.Ppi;
@@ -21,7 +23,7 @@ namespace Service
         public bool AdaptiveStale => true;
 
         public bool Run(Action<EdgeFrame> onFrame, CaptureStatus status, CancellationToken token) =>
-            Capture.Run(onFrame, _log, status, _delayMs, token);
+            Capture.Run(onFrame, _log, status, _delayMs, token, _skipBottom);
     }
 
     // A native software capture (SecVideoPlane, SecScreenCapture): what GuardedSoftwareSource
