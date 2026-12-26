@@ -1,13 +1,13 @@
 name: Tizen LSC TEST
 on:
   push:
-    branches: [test-lsc-1.7.9]
+    branches: [test-lsc-1.7.10]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   checks:
-    if: github.ref == 'refs/heads/test-lsc-1.7.9'
+    if: github.ref == 'refs/heads/test-lsc-1.7.10'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -24,6 +24,8 @@ jobs:
           dotnet-version: 8.0.x
       - run: npm ci
       - run: npm run protocol:check && npm run protocol:type-check && npm run protocol:test
+      - name: Launcher service recovery policy tests
+        run: node --test .github/tv-service-check/service-recovery.test.mjs
       - name: Tizen API 6 compile check
         run: dotnet build .github/tv-service-check/ServiceCheck.csproj -warnaserror:CS0168,CS0219,CS0162
       - name: C# tests including LSC wire vectors

@@ -311,6 +311,13 @@ namespace Service
             try { if (e.ReceivedAppControl.ExtraData.TryGet("command", out string c)) command = c; } catch { }
 
             if (command == "stop") { _resources?.Dispose(); _capture?.Dispose(); Exit(); }
+            else if (command == "ensure-running")
+            {
+                // AppControl can also reach the already-running process. Recover its IPC
+                // port if initialization failed, without restarting capture or TCP outputs.
+                if (_statusPort == null)
+                    _statusPort = StatusPort.TryStart(BuildStatusJson, this, (ev, detail) => SendLog(ev, detail));
+            }
             else if (command == "start")
             {
                 _discovery?.TriggerNow();
