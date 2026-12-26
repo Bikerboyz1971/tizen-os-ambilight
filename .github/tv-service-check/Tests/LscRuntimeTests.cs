@@ -39,11 +39,20 @@ namespace Service
             var reversed = LscTuyaOutput.MapEdgesToZones(frame, 20, false, 0);
             var shifted = LscTuyaOutput.MapEdgesToZones(frame, 20, true, 1);
             Check(reversed[1] == 255 && shifted[5] == 255 && shifted[1] == 255, "LSC U direction and start offset");
+            var striped = (byte[])rgb.Clone();
+            for (int j = 0; j < 5; j++) { striped[j*3] = (byte)(j%2 == 0 ? 255 : 0); striped[j*3+1] = (byte)(j%2 == 0 ? 0 : 255); }
+            var nearest = LscTuyaOutput.MapEdgesToZones(new EdgeFrame(5,2,striped),20,false,0,true);
+            bool originalColors = true;
+            for (int j = 0; j < 20; j++) originalColors &= nearest[j*3] + nearest[j*3+1] + nearest[j*3+2] == 255 &&
+                (nearest[j*3] == 255 || nearest[j*3+1] == 255 || nearest[j*3+2] == 255);
+            Check(originalColors, "LSC anti-clockwise nearest samples never invent an interpolated hue");
             var candidates = new List<(int zoneIndex, int delta, byte r, byte g, byte b, int age)> { (0, 200, 0,0,0,1), (1, 100,0,0,0,8) };
             Check(LscTuyaOutput.SelectZone(candidates).zoneIndex == 1, "LSC older change cannot starve");
 
             var groupedCandidates = new List<(int zoneIndex, int delta, byte r, byte g, byte b, int age)> { (0, 255, 0,0,0,1), (5, 11,0,0,0,2) };
-            Check(LscTuyaOutput.SelectZone(groupedCandidates, true).zoneIndex == 5, "LSC grouped scheduler serves older side first");
+            Check(LscTuyaOutput.SelectZone(groupedCandidates, true).zoneIndex == 0, "LSC grouped scheduler prioritises visible change");
+            groupedCandidates[1] = (5,11,0,0,0,3);
+            Check(LscTuyaOutput.SelectZone(groupedCandidates, true).zoneIndex == 5, "LSC group fairness after 3 cycles");
             Check(LscTuyaOutput.RecoveredInterval(2000,250,3,2000) == 2000, "LSC recovery requires four stable writes");
             Check(LscTuyaOutput.RecoveredInterval(2000,250,4,1999) == 2000, "LSC recovery requires quiet period");
             Check(LscTuyaOutput.RecoveredInterval(2000,250,4,2000) == 1000 &&
@@ -89,8 +98,23 @@ namespace Service
                 !LscTuyaOutput.NeedsRefresh(true,0,15,4000,false) &&
                 LscTuyaOutput.NeedsRefresh(false,0,15,0,false), "LSC refresh only stale Turbo groups or actual changes");
             var weighted = new byte[] {0,255,0, 100,100,100};
-            LscTuyaOutput.AverageGroupColors(weighted, new[] {new[] {0,1}, null});
-            Check(weighted[1] > 178 && weighted[0] < 50 && weighted[1] == weighted[4], "LSC chroma weighting retains dominant green");
+            LscTuyaOutput.DominantGroupColors(weighted, new[] {new[] {0,1}, null});
+            Check(weighted[1] == 255 && weighted[0] == 0 && weighted[1] == weighted[4], "LSC actual dominant green is not diluted");
+            byte[] mixed = {0,255,0, 0,255,0, 0,0,255};
+            LscTuyaOutput.DominantGroupColors(mixed, new[] {new[] {0,1,2}, null, null});
+            Check(mixed[7] == 255 && mixed[8] == 0, "LSC Green/blue never blends into artificial cyan");
+            byte[] neutral = {200,200,200, 200,200,200, 200,200,200, 0,0,255};
+            LscTuyaOutput.DominantGroupColors(neutral, new[] {new[] {0,1,2,3}, null, null, null});
+            Check(neutral[9] == 200 && neutral[10] == 200 && neutral[11] == 200, "LSC white majority not tinted by a lone blue sample");
+            Check(LscTuyaOutput.SlowerTransportFloor(200)==250 && LscTuyaOutput.SlowerTransportFloor(250)==333 &&
+                LscTuyaOutput.SlowerTransportFloor(333)==400 && LscTuyaOutput.SlowerTransportFloor(400)==500 &&
+                LscTuyaOutput.FasterTransportFloor(500)==400 && LscTuyaOutput.FasterTransportFloor(250)==0,
+                "LSC live transport loss lowers durable ceiling step by step");
+            Check(!LscTuyaOutput.TransportAccelerationAllowed(0,599999,long.MaxValue) &&
+                LscTuyaOutput.TransportAccelerationAllowed(0,600000,long.MaxValue) &&
+                LscTuyaOutput.TransportAccelerationAllowed(0,10000,100) &&
+                !LscTuyaOutput.TransportAccelerationAllowed(250,600000,100),
+                "LSC no-feedback acceleration waits ten minutes; protective floor takes precedence");
             Check(LscTuyaOutput.ScaleBrightness(500, .8, 150) == 600 && LscTuyaOutput.ScaleBrightness(1000, 1, 200) == 1000 && LscTuyaOutput.ScaleBrightness(500, 1, 0) == 0, "LSC side gain clamps LED brightness");
             Check(LscTuyaOutput.BalancedBlue(255,255,255,90) == 230 && LscTuyaOutput.BalancedBlue(0,0,255,80) == 255 &&
                 LscTuyaOutput.BalancedBlue(255,255,255,100) == 255 && LscTuyaOutput.BalancedBlue(0,0,0,70) == 0, "White balance neutral, warm and saturated colors");
@@ -112,7 +136,7 @@ namespace Service
                 }
                 Check(count == mode && unique && seen.Count == 20, $"LSC {mode} groups cover 20 zones exactly once");
                 var grouped = LscTuyaOutput.MapEdgesToZones(frame, 20, false, 3);
-                LscTuyaOutput.AverageGroupColors(grouped, groups);
+                LscTuyaOutput.DominantGroupColors(grouped, groups);
                 bool same = true;
                 foreach (var group in groups)
                     if (group != null)
@@ -184,6 +208,7 @@ namespace Service
             LscGroupedReconnectTest(7);
             LscGroupedReconnectTest(8);
             LscStartupRetryTest();
+            LscColorTransitionTest();
             LscCalibrationResumeTest(7);
             LscCalibrationResumeTest(8);
             LscCalibrationResumeTest(8, 2);
@@ -307,8 +332,9 @@ namespace Service
                 if (mode == 7 || mode == 8)
                 {
                     using var status = JsonDocument.Parse(StatusJson.Build(output.WriteStatus));
-                    Check(status.RootElement.GetProperty("lastError").GetString().Contains("Turbo suspendu"),
-                        "LSC Turbo latched off after real TCP loss");
+                    string detail = status.RootElement.GetProperty("lastError").GetString();
+                    Check(detail.Contains("Protection TCP") && !detail.Contains("Turbo suspendu"),
+                        "LSC Turbo stays selected under a durable adaptive cap after real TCP loss");
                 }
                 if (server.IsFaulted) Console.WriteLine(server.Exception?.GetBaseException().Message);
             }
@@ -369,6 +395,54 @@ namespace Service
                     "LSC startup handshake timeout is identified and recovered without permanent Turbo suspension");
                 release.Set();
                 server.Wait(5000);
+            }
+            listener.Stop();
+        }
+
+        private static void LscColorTransitionTest()
+        {
+            var key = Encoding.ASCII.GetBytes("0123456789abcdef");
+            var listener = new TcpListener(IPAddress.Loopback,0); listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            int stage = 0;
+            var server = Task.Run(() => {
+                using var client = listener.AcceptTcpClient();
+                client.ReceiveTimeout = 4000;
+                var stream = client.GetStream();
+                var session = LscMockHandshake(stream,key);
+                int[] hues = {60,240,120};
+                for (int step=0; step<hues.Length; step++)
+                {
+                    Volatile.Write(ref stage,step);
+                    var zones = new HashSet<int>();
+                    long start = Environment.TickCount64;
+                    while (zones.Count < 20 && Environment.TickCount64 - start < 3000)
+                    {
+                        var packet = LscMockReadDps(stream,session);
+                        int hue = BinaryPrimitives.ReadUInt16BigEndian(packet.bytes.AsSpan(5,2));
+                        if (hue != hues[step])
+                        {
+                            if (step > 0 && hue == hues[step-1]) continue;
+                            throw new IOException("unexpected blended hue during scene change");
+                        }
+                        for (int j=12;j<packet.bytes.Length;j++) zones.Add(packet.bytes[j]);
+                    }
+                    if (zones.Count!=20) throw new IOException("scene change failed to reach all 20 physical segments");
+                }
+            });
+            var settings = new LscTuyaSettings { Enabled=true,Host="127.0.0.1",Port=port,DeviceId="synthetic",
+                LocalKey="0123456789abcdef",Segments=20,SmoothingMs=80,MaxFps=8,Clockwise=false };
+            using (var output = new LscTuyaOutput(settings,(_,_)=>{}))
+            {
+                output.Start(); long end=Environment.TickCount64+14000;
+                while (!server.IsCompleted && Environment.TickCount64<end)
+                {
+                    int n=Volatile.Read(ref stage);
+                    output.Offer(n==0?SolidEdge(255,255,0):n==1?SolidEdge(0,0,255):SolidEdge(0,255,0));
+                    Thread.Sleep(25);
+                }
+                Check(server.Status==TaskStatus.RanToCompletion,"LSC anti-clockwise live yellow/blue/green changes reach all segments without blended hue");
+                if (server.IsFaulted) Console.WriteLine(server.Exception?.GetBaseException().Message);
             }
             listener.Stop();
         }

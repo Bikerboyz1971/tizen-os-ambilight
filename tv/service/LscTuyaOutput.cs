@@ -43,8 +43,8 @@ namespace Service
         private int _pendingTestConn;
         private long _testColorsUntilTicks;
         private int _testPattern; // 0 RGB, 1..3 white side, 4 white all
-        private int _transportRetryUsed;
-        private bool _transportRetryPending;
+        private int _transportFloorMs;
+        private long _lastLiveLossAt;
         private int _slowReplies;
         private uint _heartbeatSequence;
         private bool _heartbeatPending;
@@ -102,8 +102,19 @@ namespace Service
         private int MaxLiveFrameAgeMs => TurboRequested && !_groupFallback ? TurboFrameAgeMs : 1500;
         private bool TurboPlusRequested => _settings.MaxFps == 8;
         private bool TurboRequested => _settings.MaxFps == 7 || TurboPlusRequested;
-        private int TargetIntervalMs => TurboRequested && !_turboBlocked
-            ? TurboInterval(_turboStage, TurboPlusRequested) : Math.Max(SafeControlIntervalMs, 500 / Math.Max(1, _settings.MaxFps));
+        private const long DurableSessionMs = 600000;
+        private int TargetIntervalMs => Math.Max(_transportFloorMs, TurboRequested && !_turboBlocked
+            ? TurboInterval(_turboStage, TurboPlusRequested) : Math.Max(SafeControlIntervalMs, 500 / Math.Max(1, _settings.MaxFps)));
+
+        // A live-session loss is evidence to reduce offered load, not to switch
+        // to 20 individual commands or immediately retry the same high cadence.
+        internal static int SlowerTransportFloor(int observedInterval) =>
+            observedInterval < 250 ? 250 : observedInterval < 333 ? 333 :
+            observedInterval < 400 ? 400 : 500;
+        internal static int FasterTransportFloor(int floor) =>
+            floor > 400 ? 400 : floor > 333 ? 333 : floor > 250 ? 250 : 0;
+        internal static bool TransportAccelerationAllowed(int floor, long sessionAge, long replyAge) =>
+            floor == 0 && (sessionAge >= DurableSessionMs || replyAge <= 2000);
 
         internal static int TurboInterval(int stage, bool plus = false)
             => stage <= 0 ? 250 : stage == 1 ? 200 : !plus ? 167 : stage == 2 ? 182 : stage == 3 ? 167 : 143;
@@ -156,14 +167,15 @@ namespace Service
         internal static int TransportRecoveryInterval(int failures) => failures <= 2 ? 500 : 750;
         private void RegisterTransportFailure(bool recoverable = false, bool connectionAttempt = false)
         {
-            // Failed startup/renegotiation attempts cannot demonstrate that Turbo
-            // overloaded the device. Keep cooldown, but preserve any live-loss retry.
-            // Authentication/protocol errors still latch the protection.
-            if (!connectionAttempt)
+            // Failed startup attempts are not evidence of overload. Hard protocol
+            // or authentication errors retain the old safety latch.
+            if (recoverable)
             {
-                _transportRetryPending = TurboPlusRequested && recoverable && !_turboBlocked && !_groupFallback && _transportRetryUsed == 0;
-                BlockTurbo();
+                _transportFloorMs = Math.Max(_transportFloorMs, SlowerTransportFloor(Math.Max(_transportFloorMs, _dynamicMinIntervalMs)));
+                _lastLiveLossAt = Environment.TickCount64;
+                ResetTurboStage();
             }
+            else if (!connectionAttempt) BlockTurbo();
             _transportFailureStreak = Math.Min(3, _transportFailureStreak + 1);
             long now = Environment.TickCount64;
             _transportCooldownUntil = now + TransportCooldownMs(_transportFailureStreak);
@@ -273,7 +285,8 @@ namespace Service
             WriteMeasurement(w, "replyMs", Interlocked.Read(ref _replyMs));
             WriteMeasurement(w, "calibrationMs", Interlocked.Read(ref _calibrationMs));
             string detail = _groupFallback ? "Repli Precise (commande groupee ou connexion en erreur). " + (_lastError ?? "") : _lastError;
-            if (_turboBlocked) detail = "Turbo suspendu : cadence normale. " + (detail ?? "");
+            if (_turboBlocked) detail = "Turbo suspendu : protection protocole. " + (detail ?? "");
+            if (_transportFloorMs > 0) detail = Invariant($"Protection TCP : {_transportFloorMs} ms min. ") + (detail ?? "");
             long now = Environment.TickCount64;
             if (Interlocked.Read(ref _testColorsUntilTicks) > now)
                 detail = "Calibration temporaire. " + (detail ?? "");
@@ -346,14 +359,23 @@ namespace Service
 
                     long now = Environment.TickCount64;
                     if (now - _sessionReadyAt >= 10000) { _backoffMs = 1000; Volatile.Write(ref _consecutive914, 0); }
-                    if (now - _sessionReadyAt >= 30000) _transportFailureStreak = 0;
+                    if (now - _sessionReadyAt >= DurableSessionMs && now - _lastLiveLossAt >= DurableSessionMs)
+                    {
+                        _transportFailureStreak = 0;
+                        if (_transportFloorMs > 0 && !_turboBlocked)
+                        {
+                            _transportFloorMs = FasterTransportFloor(_transportFloorMs);
+                            _lastLiveLossAt = now; // another complete stable window before further increase
+                            ResetTurboStage();
+                        }
+                    }
                     if (now - lastHeartbeatAt >= HeartbeatIntervalMs)
                     {
                         if (TurboRequested && _heartbeatConfirmed && _heartbeatPending && ++_missedHeartbeats >= 2)
                         {
                             // Reconnect only if a previously responsive heartbeat stops replying.
-                            _turboTopBlocked = true; ResetTurboStage(); _lastSentRgb = null;
-                            CloseSocket(); Interlocked.Exchange(ref _nextConnectTicks, 0);
+                            _turboTopBlocked = true; RegisterTransportFailure(true); _lastSentRgb = null;
+                            CloseSocket(); Interlocked.Exchange(ref _nextConnectTicks, Environment.TickCount64 + 1000);
                             _log("LscTuyaRecovery", "Two previously supported heartbeats missed; fresh session.");
                             continue;
                         }
@@ -473,6 +495,10 @@ namespace Service
             // Optional TCP keepalive; no assumption that firmware ACKs every DPS.
             try { sock.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true); } catch (SocketException) { }
             catch (NotSupportedException) { }
+            // Publish the in-flight socket too: RequestStop can close it before a
+            // replacement worker starts, instead of leaving two competing sessions.
+            Interlocked.Exchange(ref _socket, sock);
+            if (_cts.IsCancellationRequested) { CloseSocket(); return; }
             try
             {
                 var connectTask = sock.ConnectAsync(_settings.Host, _settings.Port);
@@ -490,8 +516,7 @@ namespace Service
                 throw;
             }
 
-            if (_cts.IsCancellationRequested) { sock.Dispose(); return; }
-            _socket = sock;
+            if (_cts.IsCancellationRequested) { CloseSocket(); return; }
             _powered = false;
             _connected = true;
             _sessionReady = false;
@@ -591,10 +616,11 @@ namespace Service
         private void ProcessAndSendFrame(EdgeFrame frame, int dtMs, bool live)
         {
             int zones = Math.Clamp(_settings.Segments, 1, 20);
-            byte[] targetRgb = MapEdgesToZones(frame, zones, _settings.Clockwise, _settings.StartOffset);
             var groups = _groupFallback ? _preciseGroups : _selectedGroups;
-            if (groups != _preciseGroups)
-                AverageGroupColors(targetRgb, groups);
+            bool grouped = groups != _preciseGroups;
+            byte[] targetRgb = MapEdgesToZones(frame, zones, _settings.Clockwise, _settings.StartOffset, grouped);
+            if (grouped)
+                DominantGroupColors(targetRgb, groups);
             for (int z = 0; z < zones; z++)
                 targetRgb[z*3+2] = BalancedBlue(targetRgb[z*3],targetRgb[z*3+1],targetRgb[z*3+2],_settings.BlueForSide(_sideByPhysicalZone[z]));
 
@@ -610,14 +636,14 @@ namespace Service
                 bool sceneCut = Math.Abs(avgLuma - _lastAvgLuma) > 51;
                 _lastAvgLuma = avgLuma;
 
-                bool fastScene = TurboRequested && !_turboBlocked && !_groupFallback;
-                int tau = sceneCut ? Math.Min(fastScene ? 10 : 40, _settings.SmoothingMs) : _settings.SmoothingMs;
+                bool fastScene = TurboRequested && !_groupFallback;
+                int tau = sceneCut ? Math.Min(fastScene ? 10 : 40, _settings.SmoothingMs) : fastScene ? Math.Min(40, _settings.SmoothingMs) : _settings.SmoothingMs;
                 double alpha = tau <= 0 ? 1.0 : (1.0 - Math.Exp(-dtMs / (double)tau));
                 for (int i = 0; i < targetRgb.Length; i += 3)
                 {
                     double delta = Math.Max(Math.Abs(targetRgb[i] - _smoothRgb[i]), Math.Max(Math.Abs(targetRgb[i+1] - _smoothRgb[i+1]), Math.Abs(targetRgb[i+2] - _smoothRgb[i+2])));
                     // Detect hue changes at similar luminance as well as dark/light scene cuts.
-                    double a = delta >= (fastScene ? 56 : 96) ? 1.0 : fastScene && delta >= 32 ? Math.Max(alpha, 0.85) : alpha;
+                    double a = delta >= (fastScene ? 32 : 96) ? 1.0 : alpha;
                     for (int c = 0; c < 3; c++) _smoothRgb[i+c] += (targetRgb[i+c] - _smoothRgb[i+c]) * a;
                 }
             }
@@ -694,13 +720,6 @@ namespace Service
         {
             _stableCommands = Math.Min(16, _stableCommands + 1);
             long now = Environment.TickCount64;
-            if (_transportRetryPending && !_groupFallback && _stableCommands >= 12 && now - _sessionReadyAt >= 30000 && now >= _transportCooldownUntil)
-            {
-                _transportRetryPending = false; _transportRetryUsed++;
-                _turboBlocked = false; _turboTopBlocked = true; // one cautious retry, capped at 5/s
-                ResetTurboStage();
-                _log("LscTuyaTurbo", "Stable TCP recovered; retry up to 5/s once.");
-            }
             if (TurboPlusRequested && RequiresFeedback(_turboStage, true) && _slowReplies >= 3)
             {
                 _turboStage--; _slowReplies = 0; _stageReplies = 0; _stableCommands = 0; _lastThrottleAt = now;
@@ -713,10 +732,10 @@ namespace Service
             if (FeedbackLost(_turboStage, TurboPlusRequested, _stableCommands, _lastMatchingReplyAt, now))
             {
                 _turboTopBlocked = true;
-                ResetTurboStage();
+                RegisterTransportFailure(true);
                 _lastSentRgb = null;
                 CloseSocket();
-                Interlocked.Exchange(ref _nextConnectTicks, 0);
+                Interlocked.Exchange(ref _nextConnectTicks, Environment.TickCount64 + 1000);
                 _log("LscTuyaTurbo", "Accelerated feedback lost; renegotiate, maximum 5/s.");
                 return;
             }
@@ -724,6 +743,7 @@ namespace Service
                 now >= _transportCooldownUntil && _dynamicMinIntervalMs == TargetIntervalMs &&
                 !(_turboStage == 1 && _turboTopBlocked);
             long replyAge = _lastMatchingReplyAt == 0 ? long.MaxValue : now - _lastMatchingReplyAt;
+            eligible &= TransportAccelerationAllowed(_transportFloorMs, now - _sessionReadyAt, replyAge);
             int stage = TurboPlusRequested
                 ? AdvanceTurboPlus(_turboStage, eligible, _stableCommands, now - _lastThrottleAt, _stageReplies, replyAge)
                 : AdvanceTurbo(_turboStage, eligible, _stableCommands, now - _lastThrottleAt, _stageReplies, replyAge);
@@ -753,7 +773,8 @@ namespace Service
             var best = candidates[0];
             foreach (var c in candidates)
             {
-                bool older = (grouped || c.age >= 8 || best.age >= 8) && c.age != best.age;
+                int maxWait = grouped ? 3 : 8;
+                bool older = (c.age >= maxWait || best.age >= maxWait) && c.age != best.age;
                 if (older ? c.age > best.age : c.delta > best.delta) best = c;
             }
             return best;
@@ -967,7 +988,6 @@ namespace Service
 
         private void ThrottleOnProtocolError(int code, string detail)
         {
-            _transportRetryPending = false;
             BlockTurbo();
             DisableGroupedAfterError();
             _dynamicMinIntervalMs = Math.Min(2000, Math.Max(500, _dynamicMinIntervalMs * 2));
@@ -1003,24 +1023,58 @@ namespace Service
             return byRep;
         }
 
-        internal static void AverageGroupColors(byte[] rgb, int[][] groups)
+        internal static void DominantGroupColors(byte[] rgb, int[][] groups)
         {
-            foreach (var g in groups)
+            foreach (var group in groups)
             {
-                if (g == null || g.Length == 1) continue;
-                // Modest chroma weighting: a colorful region is less likely to be washed out
-                // by neutral samples, but no isolated sample can receive more than twice the weight.
-                int total = 0;
-                int[] sum = new int[3];
-                foreach (int z in g)
+                if (group == null || group.Length <= 1) continue;
+                int n = group.Length;
+                var hue = new int[n]; var chroma = new int[n]; var value = new int[n];
+                int chromaticCount = 0, neutralCount = 0;
+                for (int i = 0; i < n; i++)
                 {
-                    int r = rgb[z*3], gr = rgb[z*3+1], b = rgb[z*3+2];
-                    int weight = 255 + Math.Max(r, Math.Max(gr,b)) - Math.Min(r, Math.Min(gr,b));
-                    total += weight;
-                    sum[0] += r * weight; sum[1] += gr * weight; sum[2] += b * weight;
+                    int z = group[i]*3;
+                    int r = rgb[z], g = rgb[z+1], b = rgb[z+2];
+                    value[i] = Math.Max(r, Math.Max(g,b));
+                    chroma[i] = value[i] - Math.Min(r, Math.Min(g,b));
+                    hue[i] = Tuya35Protocol.RgbToHsvTuya((byte)r,(byte)g,(byte)b).h;
+                    if (chroma[i] >= 24) chromaticCount++; else neutralCount++;
                 }
-                foreach (int z in g)
-                    for (int c = 0; c < 3; c++) rgb[z*3+c] = (byte)((sum[c] + total/2) / total);
+                int chosen = -1, bestScore = -1;
+                // A lone colorful pixel must not tint a largely white/black edge.
+                if (chromaticCount * 3 >= n)
+                {
+                    for (int i = 0; i < n; i++)
+                    {
+                        if (chroma[i] < 24) continue;
+                        int score = 0, support = 0;
+                        for (int j = 0; j < n; j++)
+                        {
+                            if (chroma[j] < 24) continue;
+                            int diff = Math.Abs(hue[i]-hue[j]);
+                            if (Math.Min(diff,360-diff) <= 35) { support++; score += 255+chroma[j]; }
+                        }
+                        if (support * 3 < n) continue;
+                        if (score > bestScore || (score == bestScore && chroma[i] > chroma[chosen]))
+                        { chosen = i; bestScore = score; }
+                    }
+                }
+                if (chosen < 0)
+                {
+                    // Neutral edge: select the observed neutral nearest its mean
+                    // brightness, avoiding colored fringes and fabricated hues.
+                    if (neutralCount > 0)
+                    {
+                        int sum = 0;
+                        for (int i = 0; i < n; i++) if (chroma[i] < 24) sum += value[i];
+                        for (int i = 0; i < n; i++) if (chroma[i] < 24 &&
+                            (chosen < 0 || Math.Abs(value[i]*neutralCount-sum) < Math.Abs(value[chosen]*neutralCount-sum))) chosen = i;
+                    }
+                    else { chosen = 0; for (int i = 1; i < n; i++) if (chroma[i] > chroma[chosen]) chosen = i; }
+                }
+                int src = group[chosen] * 3;
+                byte rr = rgb[src], gg = rgb[src+1], bb = rgb[src+2];
+                foreach (int z in group) { rgb[z*3]=rr; rgb[z*3+1]=gg; rgb[z*3+2]=bb; }
             }
         }
 
@@ -1038,7 +1092,7 @@ namespace Service
             return ((logical + startOffset) % zones + zones) % zones;
         }
 
-        internal static byte[] MapEdgesToZones(EdgeFrame frame, int zones, bool clockwise, int startOffset)
+        internal static byte[] MapEdgesToZones(EdgeFrame frame, int zones, bool clockwise, int startOffset, bool nearest = false)
         {
             var mapped = new byte[zones * 3];
             for (int z = 0; z < zones; z++)
@@ -1047,8 +1101,9 @@ namespace Service
                 int count = side == 1 ? frame.H : frame.V;
                 int offset = side == 0 ? frame.LeftOffset : side == 1 ? frame.TopOffset : frame.RightOffset;
                 double sample = Math.Clamp(fraction * count - 0.5, 0.0, count - 1.0);
-                int lo = (int)Math.Floor(sample), hi = Math.Min(lo + 1, count - 1);
-                double t = sample - lo;
+                int lo = nearest ? (int)Math.Round(sample, MidpointRounding.AwayFromZero) : (int)Math.Floor(sample);
+                int hi = nearest ? lo : Math.Min(lo + 1, count - 1);
+                double t = nearest ? 0 : sample - lo;
                 int dst = PhysicalZoneIndex(z, zones, clockwise, startOffset) * 3;
                 for (int c = 0; c < 3; c++)
                     mapped[dst + c] = (byte)Math.Round(frame.Rgb[offset + lo * 3 + c] * (1 - t) + frame.Rgb[offset + hi * 3 + c] * t);
