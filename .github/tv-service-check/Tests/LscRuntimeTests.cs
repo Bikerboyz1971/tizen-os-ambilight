@@ -58,12 +58,18 @@ namespace Service
                 LscTuyaOutput.TransportRecoveryInterval(3) == 750, "LSC adaptive recovery interval");
             Check(LscTuyaOutput.TurboInterval(0) == 250 && LscTuyaOutput.TurboInterval(1) == 200 &&
                 LscTuyaOutput.TurboInterval(2) == 167 && LscTuyaOutput.TurboInterval(99) == 167, "LSC Turbo bounded pacing");
-            Check(LscTuyaOutput.AdvanceTurbo(0,true,11,10000) == 0 &&
-                LscTuyaOutput.AdvanceTurbo(0,true,12,9999) == 0 &&
-                LscTuyaOutput.AdvanceTurbo(0,false,16,60000) == 0, "LSC Turbo requires time, writes and no error");
-            Check(LscTuyaOutput.AdvanceTurbo(0,true,12,10000) == 1 &&
-                LscTuyaOutput.AdvanceTurbo(1,true,12,10000) == 2 &&
-                LscTuyaOutput.AdvanceTurbo(2,true,16,60000) == 2, "LSC Turbo increases one stage at a time");
+            Check(LscTuyaOutput.AdvanceTurbo(0,true,11,10000,0,long.MaxValue) == 0 &&
+                LscTuyaOutput.AdvanceTurbo(0,true,12,9999,0,long.MaxValue) == 0 &&
+                LscTuyaOutput.AdvanceTurbo(0,false,16,60000,12,0) == 0, "LSC Turbo requires time, writes and no error");
+            Check(LscTuyaOutput.AdvanceTurbo(0,true,12,10000,0,long.MaxValue) == 1 &&
+                LscTuyaOutput.AdvanceTurbo(1,true,12,10000,0,long.MaxValue) == 1 &&
+                LscTuyaOutput.AdvanceTurbo(1,true,12,10000,4,2001) == 1 &&
+                LscTuyaOutput.AdvanceTurbo(1,true,12,10000,4,100) == 2 &&
+                LscTuyaOutput.AdvanceTurbo(2,true,16,60000,12,0) == 2, "LSC Turbo 5/s without ACK, 6/s only with recent correlated replies");
+            Check(LscTuyaOutput.NeedsRefresh(true,0,15,4000,true) &&
+                !LscTuyaOutput.NeedsRefresh(true,0,15,3999,true) &&
+                !LscTuyaOutput.NeedsRefresh(true,0,15,4000,false) &&
+                LscTuyaOutput.NeedsRefresh(false,0,15,0,false), "LSC refresh only stale Turbo groups or actual changes");
             var weighted = new byte[] {0,255,0, 100,100,100};
             LscTuyaOutput.AverageGroupColors(weighted, new[] {new[] {0,1}, null});
             Check(weighted[1] > 178 && weighted[0] < 50 && weighted[1] == weighted[4], "LSC chroma weighting retains dominant green");
@@ -152,6 +158,7 @@ namespace Service
             LscGroupedRuntimeTest();
             LscGroupedReconnectTest(5);
             LscGroupedReconnectTest(7);
+            LscCalibrationResumeTest();
         }
 
         private static void LscGroupedRuntimeTest()
@@ -262,6 +269,56 @@ namespace Service
                     Check(status.RootElement.GetProperty("lastError").GetString().Contains("Turbo suspendu"),
                         "LSC Turbo latched off after real TCP loss");
                 }
+                if (server.IsFaulted) Console.WriteLine(server.Exception?.GetBaseException().Message);
+            }
+            listener.Stop();
+        }
+
+        private static void LscCalibrationResumeTest()
+        {
+            var key = Encoding.ASCII.GetBytes("0123456789abcdef");
+            var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            var server = Task.Run(() =>
+            {
+                using (var first = listener.AcceptTcpClient())
+                {
+                    first.ReceiveTimeout = 10000;
+                    var stream = first.GetStream(); var session = LscMockHandshake(stream, key);
+                    var hues = new HashSet<int>();
+                    long prior = 0;
+                    for (int i = 0; i < 3; i++)
+                    {
+                        var packet = LscMockReadDps(stream, session);
+                        long at = Environment.TickCount64;
+                        if (prior != 0 && at - prior < 220) throw new IOException("calibration faster than safe cadence");
+                        prior = at;
+                        hues.Add(BinaryPrimitives.ReadUInt16BigEndian(packet.bytes.AsSpan(5,2)));
+                    }
+                    if (!hues.SetEquals(new[] {0,120,240})) throw new IOException("calibration colors invalid");
+                    while (stream.ReadByte() >= 0) { } // wait for intentional session close
+                }
+                using (var second = listener.AcceptTcpClient())
+                {
+                    second.ReceiveTimeout = 5000;
+                    var stream = second.GetStream(); var session = LscMockHandshake(stream, key);
+                    for (int i = 0; i < 3; i++)
+                    {
+                        var packet = LscMockReadDps(stream, session);
+                        if (BinaryPrimitives.ReadUInt16BigEndian(packet.bytes.AsSpan(5,2)) != 60)
+                            throw new IOException("live yellow not restored after calibration");
+                    }
+                }
+            });
+            var settings = new LscTuyaSettings { Enabled = true, Host = "127.0.0.1", Port = port,
+                DeviceId = "synthetic", LocalKey = "0123456789abcdef", Segments = 20, SmoothingMs = 0, MaxFps = 7 };
+            using (var output = new LscTuyaOutput(settings, (_, _) => {}))
+            {
+                output.TriggerTestColors(); output.Start();
+                long end = Environment.TickCount64 + 15000;
+                while (!server.IsCompleted && Environment.TickCount64 < end)
+                { output.Offer(SolidEdge(255,255,0)); Thread.Sleep(25); }
+                Check(server.Status == TaskStatus.RanToCompletion, "LSC Turbo resumes all 3 live colors after calibration, on fresh session");
                 if (server.IsFaulted) Console.WriteLine(server.Exception?.GetBaseException().Message);
             }
             listener.Stop();

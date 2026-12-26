@@ -391,7 +391,7 @@ export function Outputs(p: ScreenProps) {
               <div class={`out-field${f('lf-maxFps') ? ' focused' : ''}`}>
                 <div class="out-field-text">
                   <span class="out-field-label">Mode de rendu</span>
-                  <span class="out-field-hint">OK : Precis, Equilibre, Rapide, Turbo TEST (4 a 6 cmd/s)</span>
+                  <span class="out-field-hint">OK : Precis, Equilibre, Rapide, Turbo adaptatif (5, 6 si reponses)</span>
                 </div>
                 <Button focused={f('lf-maxFps')} tabIndex={-1}>{modeName}</Button>
               </div>

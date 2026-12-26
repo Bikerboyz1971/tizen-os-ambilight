@@ -48,6 +48,10 @@ namespace Service
         private bool[] _lastSentValid;
         private long _lastControlAt;
         private long _calibrationSentFor;
+        private long _lastCaptureOfferAt;
+        private long _resumeAfterCalibrationAt;
+        private int _blankAfterCalibrationRemaining;
+        private long[] _lastSentAt;
         private bool _powered;
         private int _stopping;
         private int _roundRobinCursor;
@@ -81,13 +85,34 @@ namespace Service
         private long _sessionReadyAt;
         private int _turboStage;
         private volatile bool _turboBlocked;
+        private bool _turboTopBlocked;
+        private int _stageReplies;
+        private uint _lastConfirmedDpsSequence;
+        private long _lastMatchingReplyAt;
         private bool TurboRequested => _settings.MaxFps == 7;
         private int TargetIntervalMs => TurboRequested && !_turboBlocked
             ? TurboInterval(_turboStage) : Math.Max(SafeControlIntervalMs, 500 / Math.Max(1, _settings.MaxFps));
 
         internal static int TurboInterval(int stage) => stage <= 0 ? 250 : stage == 1 ? 200 : 167;
-        internal static int AdvanceTurbo(int stage, bool eligible, int stable, long quietMs)
-            => eligible && stable >= 12 && quietMs >= 10000 ? Math.Min(2, stage + 1) : stage;
+        internal static int AdvanceTurbo(int stage, bool eligible, int stable, long quietMs, int confirmedReplies, long replyAgeMs)
+        {
+            if (!eligible || stable < 12 || quietMs < 10000) return stage;
+            if (stage == 0) return 1;
+            return stage == 1 && confirmedReplies >= 4 && replyAgeMs <= 2000 ? 2 : stage;
+        }
+        internal static bool NeedsRefresh(bool valid, int delta, int threshold, long ageMs, bool groupedTurbo)
+            => !valid || delta >= Math.Max(1, threshold) || (groupedTurbo && ageMs >= 4000);
+
+        private void ResetTurboStage()
+        {
+            _turboStage = 0;
+            _stageReplies = 0;
+            _lastMatchingReplyAt = 0;
+            _lastConfirmedDpsSequence = 0;
+            _stableCommands = 0;
+            _lastThrottleAt = Environment.TickCount64;
+            _dynamicMinIntervalMs = Math.Max(_dynamicMinIntervalMs, RecoveryTarget(_lastThrottleAt));
+        }
         private void BlockTurbo()
         {
             if (!TurboRequested) return;
@@ -150,6 +175,8 @@ namespace Service
             if (!_settings.AutoActivate)
                 return;
 
+            if (Environment.TickCount64 - frame.CreatedAtTicks <= 1500)
+                Interlocked.Exchange(ref _lastCaptureOfferAt, Environment.TickCount64);
             var overwritten = Interlocked.Exchange(ref _pendingFrame, frame);
             if (overwritten != null)
                 Interlocked.Increment(ref _framesDropped);
@@ -158,6 +185,8 @@ namespace Service
 
         public void TriggerTestConnection()
         {
+            // An explicit connection test cancels any in-progress colour test.
+            Interlocked.Exchange(ref _testColorsUntilTicks, 0);
             Interlocked.Exchange(ref _pendingTestConn, 1);
             Interlocked.Exchange(ref _nextConnectTicks, 0);
             Volatile.Write(ref _consecutive914, 0);
@@ -198,6 +227,13 @@ namespace Service
             WriteMeasurement(w, "calibrationMs", Interlocked.Read(ref _calibrationMs));
             string detail = _groupFallback ? "Repli Precise (commande groupee ou connexion en erreur). " + (_lastError ?? "") : _lastError;
             if (_turboBlocked) detail = "Turbo suspendu : cadence normale. " + (detail ?? "");
+            long now = Environment.TickCount64;
+            if (Interlocked.Read(ref _testColorsUntilTicks) > now)
+                detail = "Calibration temporaire. " + (detail ?? "");
+            else if (_settings.AutoActivate && now - Interlocked.Read(ref _lastCaptureOfferAt) > 2500)
+                detail = "Attente de nouvelles images TV. " + (detail ?? "");
+            else if (TurboRequested && !_turboBlocked && _dynamicMinIntervalMs == 200)
+                detail = "Turbo 5 cmd/s ; 6 selon reponses LSC. " + (detail ?? "");
             w.WriteString("lastError", detail);
             w.WriteEndObject();
         }
@@ -222,11 +258,10 @@ namespace Service
                     if (testRequested)
                     {
                         CloseSocket();
-                        _turboStage = 0; // restart every handshake at <= 4/s, latch remains blocked
+                        _calibrationSentFor = 0;
                         _backoffMs = 1000;
-                        _dynamicMinIntervalMs = RecoveryTarget(Environment.TickCount64);
-                        _lastThrottleAt = Environment.TickCount64;
-                        _stableCommands = 0;
+                        // Manual test starts a new session; retain protective latches.
+                        ResetTurboStage();
                     }
 
                     if (_socket == null || !_sessionReady)
@@ -274,6 +309,8 @@ namespace Service
                     {
                         if (_calibrationSentFor != testUntil)
                         {
+                            // Test pattern is deliberately sent at normal pacing, even in Turbo.
+                            ResetTurboStage();
                             EnsurePower();
                             SendCalibrationPattern();
                             _calibrationSentFor = testUntil;
@@ -282,17 +319,56 @@ namespace Service
                         continue;
                     }
 
+                    if (_calibrationSentFor != 0)
+                    {
+                        // Calibration uses a different image source. Renegotiate once, invalidate
+                        // the sent/smoothed cache, and start rendering live frames at 4/s.
+                        _calibrationSentFor = 0;
+                        _lastSentRgb = null;
+                        _smoothRgb = null;
+                        _roundRobinCursor = 0;
+                        ResetTurboStage();
+                        if (_settings.AutoActivate)
+                        {
+                            _resumeAfterCalibrationAt = now;
+                            _blankAfterCalibrationRemaining = 0;
+                            foreach (var group in _groupFallback ? _preciseGroups : _selectedGroups)
+                                if (group != null) _blankAfterCalibrationRemaining++;
+                            CloseSocket();
+                            Interlocked.Exchange(ref _nextConnectTicks, 0);
+                            _log("LscCalibrationFinished", "Fresh live session after calibration.");
+                            continue;
+                        }
+                    }
+
                     if (!_settings.AutoActivate) continue;
                     long elapsed = now - lastCycleAt;
                     if (now - _lastControlAt < _dynamicMinIntervalMs) continue;
                     var frame = Interlocked.Exchange(ref _pendingFrame, null);
-                    if (frame == null) continue;
+                    bool blanking = false;
+                    if (frame != null && Environment.TickCount64 - frame.CreatedAtTicks > 1500)
+                    {
+                        Interlocked.Increment(ref _framesDropped);
+                        frame = null;
+                    }
+                    if (frame == null)
+                    {
+                        // Never leave the diagnostic RGB pattern permanently displayed if
+                        // capture has stopped. Blank only after calibration, once per zone.
+                        if (_blankAfterCalibrationRemaining <= 0 || now - _resumeAfterCalibrationAt < 2500) continue;
+                        frame = new EdgeFrame(5, 2, new byte[42]);
+                        blanking = true;
+                    }
+                    else _blankAfterCalibrationRemaining = 0;
 
                     EnsurePower();
                     // Power-on can wait for pacing; never render an older queued frame if a newer one arrived.
-                    frame = Interlocked.Exchange(ref _pendingFrame, null) ?? frame;
+                    var fresh = Interlocked.Exchange(ref _pendingFrame, null);
+                    if (fresh != null && Environment.TickCount64 - fresh.CreatedAtTicks <= 1500)
+                    { frame = fresh; blanking = false; _blankAfterCalibrationRemaining = 0; }
+                    if (blanking) _blankAfterCalibrationRemaining--;
                     if (Environment.TickCount64 - frame.CreatedAtTicks > 1500) { Interlocked.Increment(ref _framesDropped); continue; }
-                    ProcessAndSendFrame(frame, lastCycleAt == 0 ? 140 : (int)Math.Min(elapsed, 1000));
+                    ProcessAndSendFrame(frame, lastCycleAt == 0 ? 140 : (int)Math.Min(elapsed, 1000), !blanking);
                     lastCycleAt = Environment.TickCount64;
                 }
                 catch (SocketException sex)
@@ -403,6 +479,9 @@ namespace Service
             _lastThrottleAt = _sessionReadyAt;
             _lastDpsAt = 0;
             _lastDpsSequence = 0;
+            _lastConfirmedDpsSequence = 0;
+            _lastMatchingReplyAt = 0;
+            _stageReplies = 0;
             Interlocked.Exchange(ref _actualIntervalMs, -1);
             Interlocked.Exchange(ref _replyMs, -1);
             _stableCommands = 0;
@@ -437,7 +516,7 @@ namespace Service
             _log("LscTuyaAuthError", Invariant($"code=914 consecutive={c} retryMs={delay}"));
         }
 
-        private void ProcessAndSendFrame(EdgeFrame frame, int dtMs)
+        private void ProcessAndSendFrame(EdgeFrame frame, int dtMs, bool live)
         {
             int zones = Math.Clamp(_settings.Segments, 1, 20);
             byte[] targetRgb = MapEdgesToZones(frame, zones, _settings.Clockwise, _settings.StartOffset);
@@ -472,6 +551,7 @@ namespace Service
             {
                 _lastSentRgb = new byte[zones * 3];
                 _lastSentValid = new bool[zones];
+                _lastSentAt = new long[zones];
                 _waitingCycles = new int[zones];
             }
 
@@ -490,7 +570,8 @@ namespace Service
                 int db = Math.Abs(b - _lastSentRgb[idx * 3 + 2]);
                 int maxDelta = Math.Max(dr, Math.Max(dg, db));
 
-                if (!_lastSentValid[idx] || maxDelta >= Math.Max(1, _settings.ChangeThreshold))
+                if (NeedsRefresh(_lastSentValid[idx], maxDelta, _settings.ChangeThreshold,
+                    Environment.TickCount64 - _lastSentAt[idx], TurboRequested && groups != _preciseGroups))
                 {
                     _waitingCycles[idx] = Math.Min(10000, _waitingCycles[idx] + 1);
                     candidates.Add((idx, _lastSentValid[idx] ? maxDelta : 256, r, g, b, _waitingCycles[idx]));
@@ -516,13 +597,14 @@ namespace Service
                 _lastSentRgb[z * 3 + 1] = item.g;
                 _lastSentRgb[z * 3 + 2] = item.b;
                 _lastSentValid[z] = true;
+                _lastSentAt[z] = Environment.TickCount64;
                 _waitingCycles[z] = 0;
             }
             _roundRobinCursor = (item.zoneIndex + 1) % zones;
             Interlocked.Increment(ref _framesSent);
             int before = _err904;
             DrainIncoming(_socket, _sessionKey);
-            if (_sessionReady && _err904 == before) RecoverCadence();
+            if (live && _sessionReady && _err904 == before) RecoverCadence();
         }
 
         // Only progress after multiple successful writes and a quiet period. The old
@@ -534,12 +616,27 @@ namespace Service
         {
             _stableCommands = Math.Min(16, _stableCommands + 1);
             long now = Environment.TickCount64;
+            // A 6/s session must continue to produce correlated replies. If replies
+            // disappear during active writes, reconnect once and keep Turbo at 5/s max.
+            if (_turboStage == 2 && _stableCommands >= 4 && now - _lastMatchingReplyAt > 3000)
+            {
+                _turboTopBlocked = true;
+                ResetTurboStage();
+                _lastSentRgb = null;
+                CloseSocket();
+                Interlocked.Exchange(ref _nextConnectTicks, 0);
+                _log("LscTuyaTurbo", "6/s feedback lost; renegotiate, maximum 5/s.");
+                return;
+            }
             int stage = AdvanceTurbo(_turboStage, TurboRequested && !_turboBlocked && !_groupFallback &&
-                now >= _transportCooldownUntil && _dynamicMinIntervalMs == TargetIntervalMs,
-                _stableCommands, now - _lastThrottleAt);
+                now >= _transportCooldownUntil && _dynamicMinIntervalMs == TargetIntervalMs &&
+                !(_turboStage == 1 && _turboTopBlocked),
+                _stableCommands, now - _lastThrottleAt, _stageReplies,
+                _lastMatchingReplyAt == 0 ? long.MaxValue : now - _lastMatchingReplyAt);
             if (stage != _turboStage)
             {
                 _turboStage = stage;
+                _stageReplies = 0;
                 _dynamicMinIntervalMs = TargetIntervalMs;
                 _stableCommands = 0;
                 _lastThrottleAt = now;
@@ -733,7 +830,16 @@ namespace Service
                     }
                     else if (pkt != null && pkt.Command == Tuya35Protocol.CmdControlNew &&
                         pkt.Sequence == _lastDpsSequence && _lastDpsSequence != 0)
-                        Interlocked.Exchange(ref _replyMs, Math.Max(0, Environment.TickCount64 - _lastDpsStartedAt));
+                    {
+                        long receivedAt = Environment.TickCount64;
+                        Interlocked.Exchange(ref _replyMs, Math.Max(0, receivedAt - _lastDpsStartedAt));
+                        if (pkt.Sequence != _lastConfirmedDpsSequence)
+                        {
+                            _lastConfirmedDpsSequence = pkt.Sequence;
+                            _lastMatchingReplyAt = receivedAt;
+                            _stageReplies = Math.Min(16, _stageReplies + 1);
+                        }
+                    }
                 }
             }
         }
