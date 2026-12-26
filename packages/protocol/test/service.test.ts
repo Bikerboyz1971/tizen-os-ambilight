@@ -53,7 +53,9 @@ describe('requests', () => {
       hyperhdr: { enabled: false, host: '', port: 19400 },
       lscTuya: { enabled: true, host: '192.0.2.1', port: 6668, localKey: key, hasLocalKey: true },
     })
-    const payload = JSON.parse(data.find(item => item.key === 'outputs')!.value)
+    const raw = data.find(item => item.key === 'outputs')?.value
+    assert(typeof raw === 'string')
+    const payload = JSON.parse(raw)
     assert.equal(payload.lscTuya.localKey, key)
     assert.equal('hasLocalKey' in payload.lscTuya, false)
   })
