@@ -5,10 +5,20 @@
   "description": "Which outputs the service streams to: the JSON carried as a string in the `outputs` value of the `set-outputs` command (see command-request.schema.json). The service rejects the whole command (ok: false) if anything is invalid; otherwise it applies the settings right away and saves them, so they replace res/ambilight.json from the next start on. The HyperHDR image size isn't part of it and stays as it was.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["esp32", "hyperhdr"],
+  "required": [
+    "esp32",
+    "hyperhdr"
+  ],
   "properties": {
-    "esp32": { "$ref": "#/$defs/Esp32OutputSettings" },
-    "hyperhdr": { "$ref": "#/$defs/HyperHdrOutputSettings" }
+    "esp32": {
+      "$ref": "#/$defs/Esp32OutputSettings"
+    },
+    "hyperhdr": {
+      "$ref": "#/$defs/HyperHdrOutputSettings"
+    },
+    "lscTuya": {
+      "$ref": "#/$defs/LscTuyaOutputSettings"
+    }
   },
   "$defs": {
     "Esp32OutputSettings": {
@@ -16,9 +26,14 @@
       "description": "UDP output to the ESP32 controllers found by discovery. Discovery itself keeps running when this is off (it also finds tools/server.py for the event log).",
       "type": "object",
       "additionalProperties": false,
-      "required": ["enabled"],
+      "required": [
+        "enabled"
+      ],
       "properties": {
-        "enabled": { "type": "boolean", "description": "Stream to the discovered controllers." }
+        "enabled": {
+          "type": "boolean",
+          "description": "Stream to the discovered controllers."
+        }
       }
     },
     "HyperHdrOutputSettings": {
@@ -26,13 +41,28 @@
       "description": "TCP output to a HyperHDR server's FlatBuffers input.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["enabled", "host", "port"],
+      "required": [
+        "enabled",
+        "host",
+        "port"
+      ],
       "properties": {
-        "enabled": { "type": "boolean", "description": "Stream to HyperHDR." },
-        "host": { "$ref": "#/$defs/hyperhdrHost" },
-        "port": { "$ref": "#/$defs/hyperhdrPort" },
-        "priority": { "$ref": "#/$defs/hyperhdrPriority" },
-        "fullFrame": { "$ref": "#/$defs/hyperhdrFullFrame" }
+        "enabled": {
+          "type": "boolean",
+          "description": "Stream to HyperHDR."
+        },
+        "host": {
+          "$ref": "#/$defs/hyperhdrHost"
+        },
+        "port": {
+          "$ref": "#/$defs/hyperhdrPort"
+        },
+        "priority": {
+          "$ref": "#/$defs/hyperhdrPriority"
+        },
+        "fullFrame": {
+          "$ref": "#/$defs/hyperhdrFullFrame"
+        }
       }
     },
     "hyperhdrHost": {
@@ -57,6 +87,91 @@
       "maximum": 250,
       "default": 150,
       "description": "HyperHDR shows the source with the lowest number; its own grabbers use 240/245."
+    },
+    "LscTuyaOutputSettings": {
+      "title": "LscTuyaOutputSettings",
+      "description": "Direct LAN TCP output to an LSC Smart Connect / Tuya v3.5 LED controller.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "host",
+        "port"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "host": {
+          "type": "string"
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 6668
+        },
+        "deviceId": {
+          "type": "string"
+        },
+        "localKey": {
+          "type": "string",
+          "writeOnly": true
+        },
+        "hasLocalKey": {
+          "type": "boolean"
+        },
+        "segments": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20,
+          "default": 20
+        },
+        "clockwise": {
+          "type": "boolean",
+          "default": true
+        },
+        "startOffset": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 19,
+          "default": 0
+        },
+        "brightness": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 0.8
+        },
+        "saturation": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2,
+          "default": 1.0
+        },
+        "smoothingMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000,
+          "default": 180
+        },
+        "maxFps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 25,
+          "default": 2
+        },
+        "changeThreshold": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 128,
+          "default": 10
+        },
+        "autoActivate": {
+          "type": "boolean",
+          "default": true
+        }
+      }
     }
   }
 }

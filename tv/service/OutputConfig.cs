@@ -7,38 +7,16 @@ using static System.FormattableString;
 
 namespace Service
 {
-    // Where the settings in effect came from: res/ambilight.json in the package, or the file
-    // the launcher's set-outputs command saved in the app's data directory (merged over
-    // res/ambilight.json, see LoadEffective).
     enum OutputSource { Package, Saved }
 
-    // Output settings (ESP32 on/off, HyperHDR target).
-    //
-    //   - res/ambilight.json, bundled into the package (Load / Parse): lenient. A missing file
-    //     means the defaults below — ESP32 only, the behaviour before outputs became
-    //     configurable. Invalid sections are disabled and reported in Warnings.
-    //   - the set-outputs command (ParseCommand) and the file it saves (Save / LoadEffective):
-    //     strict. Anything invalid rejects the whole thing — the command answers ok:false, a
-    //     bad saved file is ignored in favour of res/ambilight.json, with a warning.
-    //
-    // Same keys, ranges and defaults in both. The strict form takes no unknown keys and needs
-    // every section and key except hyperhdr.priority and hyperhdr.fullFrame (added in 1.6.0: saved
-    // files and launchers from before don't have it). It holds only what set-outputs sets
-    // (esp32.enabled, hyperhdr.enabled / host / port / priority / fullFrame); everything else, like the
-    // HyperHDR image size, always comes from res/ambilight.json, so a newer package's values
-    // apply even after set-outputs. Saved files from older versions also carry
-    // hyperhdr.imageWidth / imageHeight: those keys are accepted and ignored.
-    // Tizen-independent, so it is unit-tested in CI.
     sealed class OutputConfig
     {
         public bool Esp32Enabled { get; private set; } = true;
         public HyperHdrSettings HyperHdr { get; private set; } = new HyperHdrSettings();
+        public LscTuyaSettings LscTuya { get; private set; } = new LscTuyaSettings();
         public List<string> Warnings { get; } = new List<string>();
         public OutputSource Source { get; private set; } = OutputSource.Package;
 
-        // The problems of res/ambilight.json that affect the HyperHDR image size, worded for
-        // LoadEffective's merged result: the image size is taken from the package even when
-        // everything else comes from the saved file.
         private readonly List<string> _imageSizeWarnings = new List<string>();
 
         public static OutputConfig Load(string path)
@@ -53,12 +31,6 @@ namespace Service
             return Parse(File.ReadAllText(path));
         }
 
-        // The settings to start with: res/ambilight.json (packagePath) with the saved ones
-        // (savedPath, written by Save) over it if that file exists and is valid. The saved file
-        // sets esp32.enabled and the HyperHDR target (Source = Saved); the image size always
-        // comes from the package, and the package's problems with it are the warnings. A
-        // saved file that can't be read or is invalid is ignored and reported as the first
-        // warning; the result is then res/ambilight.json alone, with its warnings.
         public static OutputConfig LoadEffective(string packagePath, string savedPath)
         {
             var package = Load(packagePath);
@@ -67,7 +39,7 @@ namespace Service
             string problem;
             try
             {
-                string error = ParseStrict(File.ReadAllText(savedPath), true, package.HyperHdr, out var saved);
+                string error = ParseStrict(File.ReadAllText(savedPath), true, package.HyperHdr, package.LscTuya?.LocalKey, out var saved);
                 if (error == null)
                 {
                     saved.Warnings.AddRange(package._imageSizeWarnings);
@@ -118,22 +90,17 @@ namespace Service
 
                 if (root.TryGetProperty("hyperhdr", out var hyper))
                     cfg.HyperHdr = HyperHdrSettings.Parse(hyper, cfg.Warnings, cfg._imageSizeWarnings);
+
+                if (root.TryGetProperty("lscTuya", out var lsc))
+                    cfg.LscTuya = LscTuyaSettings.Parse(lsc, cfg.Warnings);
             }
             return cfg;
         }
 
-        // The "outputs" value of the set-outputs command (protocol/schemas/service/outputs.schema.json):
-        //   {"esp32": {"enabled": bool}, "hyperhdr": {"enabled": bool, "host": string, "port": int, "priority"?: int, "fullFrame"?: bool}}
-        // Returns null and the new settings (Source = Saved), or the errors, "; "-separated.
-        // The HyperHDR image size isn't part of the command: it is kept from imageSizeOf (the
-        // settings in effect), or the default without one.
-        public static string ParseCommand(string json, HyperHdrSettings imageSizeOf, out OutputConfig cfg) =>
-            ParseStrict(json, false, imageSizeOf, out cfg);
+        public static string ParseCommand(string json, HyperHdrSettings imageSizeOf, out OutputConfig cfg, string existingLocalKey = null, LscTuyaSettings existingLsc = null) =>
+            ParseStrict(json, false, imageSizeOf, existingLocalKey, out cfg, existingLsc);
 
-        // Strict parse (see the class comment); the image size is taken from imageSizeOf, or the
-        // default without one. savedFile also accepts, and ignores, the image size keys that
-        // older versions saved.
-        private static string ParseStrict(string json, bool savedFile, HyperHdrSettings imageSizeOf, out OutputConfig cfg)
+        private static string ParseStrict(string json, bool savedFile, HyperHdrSettings imageSizeOf, string existingLocalKey, out OutputConfig cfg, LscTuyaSettings existingLsc = null)
         {
             cfg = null;
             JsonDocument doc;
@@ -146,7 +113,7 @@ namespace Service
             {
                 var root = doc.RootElement;
                 if (root.ValueKind != JsonValueKind.Object) return "must be a JSON object with \"esp32\" and \"hyperhdr\"";
-                OnlyKeys(root, "", errors, "esp32", "hyperhdr");
+                OnlyKeys(root, "", errors, "esp32", "hyperhdr", "lscTuya");
 
                 if (Section(root, "esp32", errors, out var esp32))
                 {
@@ -183,17 +150,20 @@ namespace Service
                     s.Enabled = enabled;
                     result.HyperHdr = s;
                 }
+
+                if (root.TryGetProperty("lscTuya", out var lsc))
+                {
+                    result.LscTuya = LscTuyaSettings.ParseStrict(lsc, existingLocalKey, errors);
+                }
+                else if (existingLsc != null) result.LscTuya = existingLsc;
             }
             if (errors.Count > 0) return string.Join("; ", errors);
             cfg = result;
             return null;
         }
 
-        // Writes the settings for LoadEffective (SettingsFile.WriteAtomic: never half a file).
         public void Save(string path) => SettingsFile.WriteAtomic(path, StatusJson.Build(WriteSaved));
 
-        // The saved file: only the set-outputs keys. The rest (the HyperHDR image size) is read
-        // from res/ambilight.json at every start.
         private void WriteSaved(Utf8JsonWriter w)
         {
             w.WriteStartObject();
@@ -205,14 +175,16 @@ namespace Service
             w.WriteString("host", HyperHdr.Host);
             w.WriteNumber("port", HyperHdr.Port);
             w.WriteNumber("priority", HyperHdr.Priority);
-            // Only when on: a file without it is what 1.5.x wrote and can still read (it takes no
-            // unknown keys), so going back to 1.5.x keeps the outputs.
             if (HyperHdr.FullFrame) w.WriteBoolean("fullFrame", true);
             w.WriteEndObject();
+            if (LscTuya.IsConfigured)
+            {
+                w.WritePropertyName("lscTuya");
+                LscTuya.WriteJson(w, includeSecretKey: true);
+            }
             w.WriteEndObject();
         }
 
-        // The status "outputs" section: the settings in effect and where they came from.
         public void WriteJson(Utf8JsonWriter w)
         {
             w.WriteStartObject();
@@ -227,6 +199,11 @@ namespace Service
             w.WriteNumber("priority", HyperHdr.Priority);
             w.WriteBoolean("fullFrame", HyperHdr.FullFrame);
             w.WriteEndObject();
+            if (LscTuya.IsConfigured)
+            {
+                w.WritePropertyName("lscTuya");
+                LscTuya.WriteJson(w, includeSecretKey: false);
+            }
             w.WriteEndObject();
         }
 
@@ -248,7 +225,11 @@ namespace Service
             return fallback;
         }
 
-        // ------------------------------------------------------------------ strict helpers
+        internal static void OnlyKeys(JsonElement obj, string prefix, List<string> errors, params string[] allowed)
+        {
+            foreach (var p in obj.EnumerateObject())
+                if (Array.IndexOf(allowed, p.Name) < 0) errors.Add($"unknown key {prefix}{p.Name}");
+        }
 
         private static bool Section(JsonElement root, string name, List<string> errors, out JsonElement section)
         {
@@ -257,13 +238,6 @@ namespace Service
             return true;
         }
 
-        private static void OnlyKeys(JsonElement obj, string prefix, List<string> errors, params string[] allowed)
-        {
-            foreach (var p in obj.EnumerateObject())
-                if (Array.IndexOf(allowed, p.Name) < 0) errors.Add($"unknown key {prefix}{p.Name}");
-        }
-
-        // hyperhdr.fullFrame: false when missing.
         private static bool OptionalBool(JsonElement obj, string name, List<string> errors)
         {
             if (!obj.TryGetProperty(name, out var v)) return false;
@@ -273,7 +247,7 @@ namespace Service
             return false;
         }
 
-        private static bool StrictBool(JsonElement obj, string name, string section, List<string> errors)
+        internal static bool StrictBool(JsonElement obj, string name, string section, List<string> errors)
         {
             if (!obj.TryGetProperty(name, out var v)) { errors.Add($"{section}.{name} is missing"); return false; }
             if (v.ValueKind == JsonValueKind.True) return true;
@@ -282,7 +256,6 @@ namespace Service
             return false;
         }
 
-        // A hyperhdr integer; fallback null means the key is required.
         private static int StrictInt(JsonElement obj, string name, int? fallback, int min, int max, List<string> errors)
         {
             if (!obj.TryGetProperty(name, out var v))
@@ -304,26 +277,16 @@ namespace Service
         public int Priority { get; internal set; } = 150;
         public int ImageWidth { get; internal set; } = 64;
         public int ImageHeight { get; internal set; } = 36;
-        // Send HyperHDR the video's downsampled full frame when there is one (HyperHdrFeed, #74).
         public bool FullFrame { get; internal set; }
         public string Origin => "Tizen Ambilight";
 
-        // Same target and image size: an output running with other's settings can be kept as it
-        // is. FullFrame isn't compared: HyperHdrFeed switches it live, without a reconnect.
         public bool SameAs(HyperHdrSettings other) =>
             other != null && Enabled == other.Enabled && Host == other.Host && Port == other.Port
             && Priority == other.Priority && ImageWidth == other.ImageWidth && ImageHeight == other.ImageHeight;
 
-        // What on-screen keyboards type in place of the dot: "," and the Arabic comma "،" (a TV
-        // keyboard put one into "192،168.50.184"), the Arabic decimal separator, the ideographic
-        // and the full-width stops. The launcher's hostOf (tv/app/src/screens/hyperhdr.tsx) reads
-        // the same ones.
         private const string DotLookalikes = ",\u060C\u066B\u3002\uFF0E\uFF61";
 
-        // The host as typed: trimmed, with DotLookalikes read as ".". problem is set, naming the
-        // character, if what's left has one that can't be in an IP address or a host name (only
-        // ASCII letters, digits, ".", "-", "_" and the ":" of IPv6 can).
-        internal static string CleanHost(string typed, out string problem)
+        internal static string CleanHost(string typed, out string problem, string fieldName = "hyperhdr.host")
         {
             problem = null;
             var host = new StringBuilder(typed.Length);
@@ -333,14 +296,12 @@ namespace Service
                 bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
                     || c == '.' || c == '-' || c == '_' || c == ':';
                 if (!ok && problem == null)
-                    problem = $"hyperhdr.host has \"{c}\" (U+{(int)c:X4}), which can't be in an IP address or host name";
+                    problem = $"{fieldName} has \"{c}\" (U+{(int)c:X4}), which can't be in an IP address or host name";
                 host.Append(c);
             }
             return host.ToString();
         }
 
-        // Lenient parse of res/ambilight.json's hyperhdr section. The problems that affect the
-        // image size also go to imageSizeWarnings (see OutputConfig.LoadEffective).
         internal static HyperHdrSettings Parse(JsonElement obj, List<string> warnings, List<string> imageSizeWarnings)
         {
             var s = new HyperHdrSettings();
@@ -380,6 +341,167 @@ namespace Service
             s.Enabled = enabled && valid;
             if (enabled && !valid) warnings.Add("HyperHDR output disabled because of the errors above");
             return s;
+        }
+    }
+
+    sealed class LscTuyaSettings
+    {
+        public bool Enabled { get; internal set; }
+        public string Host { get; internal set; } = "";
+        public int Port { get; internal set; } = 6668;
+        public string DeviceId { get; internal set; } = "";
+        public string LocalKey { get; internal set; } = "";
+        public int Segments { get; internal set; } = 20;
+        public bool Clockwise { get; internal set; } = true;
+        public int StartOffset { get; internal set; } = 0;
+        public double Brightness { get; internal set; } = 0.8;
+        public double Saturation { get; internal set; } = 1.0;
+        public int SmoothingMs { get; internal set; } = 180;
+        public int MaxFps { get; internal set; } = 2;
+        public int ChangeThreshold { get; internal set; } = 10;
+        public bool AutoActivate { get; internal set; } = true;
+
+        public bool IsConfigured =>
+            Enabled || !string.IsNullOrEmpty(Host) || !string.IsNullOrEmpty(DeviceId) || !string.IsNullOrEmpty(LocalKey);
+
+        public bool SameAs(LscTuyaSettings other) =>
+            other != null && Enabled == other.Enabled && Host == other.Host && Port == other.Port
+            && DeviceId == other.DeviceId && LocalKey == other.LocalKey
+            && Segments == other.Segments && Clockwise == other.Clockwise && StartOffset == other.StartOffset
+            && Math.Abs(Brightness - other.Brightness) < 1e-6 && Math.Abs(Saturation - other.Saturation) < 1e-6
+            && SmoothingMs == other.SmoothingMs && MaxFps == other.MaxFps
+            && ChangeThreshold == other.ChangeThreshold && AutoActivate == other.AutoActivate;
+
+        internal static LscTuyaSettings Parse(JsonElement obj, List<string> warnings)
+        {
+            var s = new LscTuyaSettings();
+            if (obj.ValueKind != JsonValueKind.Object)
+            {
+                warnings.Add("lscTuya must be an object — LSC / Tuya 3.5 output disabled");
+                return s;
+            }
+
+            bool valid = true;
+            bool enabled = OutputConfig.GetBool(obj, "enabled", false, "lscTuya", warnings);
+            if (obj.TryGetProperty("host", out var host) && host.ValueKind == JsonValueKind.String)
+            {
+                s.Host = HyperHdrSettings.CleanHost(host.GetString(), out string problem, "lscTuya.host");
+                if (problem != null) { warnings.Add(problem); valid = false; }
+            }
+            s.Port = OutputConfig.GetInt(obj, "port", s.Port, 1, 65535, "lscTuya", warnings, ref valid);
+            if (obj.TryGetProperty("deviceId", out var dev) && dev.ValueKind == JsonValueKind.String)
+                s.DeviceId = dev.GetString().Trim();
+            if (obj.TryGetProperty("localKey", out var key) && key.ValueKind == JsonValueKind.String)
+                s.LocalKey = key.GetString();
+            s.Segments = OutputConfig.GetInt(obj, "segments", s.Segments, 1, 20, "lscTuya", warnings, ref valid);
+            s.Clockwise = OutputConfig.GetBool(obj, "clockwise", true, "lscTuya", warnings);
+            s.StartOffset = OutputConfig.GetInt(obj, "startOffset", 0, 0, 19, "lscTuya", warnings, ref valid);
+            s.SmoothingMs = OutputConfig.GetInt(obj, "smoothingMs", 180, 0, 1000, "lscTuya", warnings, ref valid);
+            s.MaxFps = OutputConfig.GetInt(obj, "maxFps", 2, 1, 25, "lscTuya", warnings, ref valid);
+            s.ChangeThreshold = OutputConfig.GetInt(obj, "changeThreshold", 10, 0, 128, "lscTuya", warnings, ref valid);
+            s.AutoActivate = OutputConfig.GetBool(obj, "autoActivate", true, "lscTuya", warnings);
+            if (obj.TryGetProperty("brightness", out var br) && br.ValueKind == JsonValueKind.Number)
+                s.Brightness = Math.Clamp(br.GetDouble(), 0.0, 1.0);
+            if (obj.TryGetProperty("saturation", out var sa) && sa.ValueKind == JsonValueKind.Number)
+                s.Saturation = Math.Clamp(sa.GetDouble(), 0.0, 2.0);
+
+            if (enabled && (string.IsNullOrEmpty(s.Host) || string.IsNullOrEmpty(s.DeviceId) || Encoding.UTF8.GetByteCount(s.LocalKey) != 16))
+            {
+                warnings.Add("lscTuya.enabled is true but host, deviceId or 16-byte localKey is missing");
+                valid = false;
+            }
+            s.Enabled = enabled && valid;
+            return s;
+        }
+
+        internal static LscTuyaSettings ParseStrict(JsonElement obj, string existingLocalKey, List<string> errors)
+        {
+            var s = new LscTuyaSettings();
+            if (obj.ValueKind != JsonValueKind.Object)
+            {
+                errors.Add("lscTuya must be an object");
+                return s;
+            }
+
+            OutputConfig.OnlyKeys(obj, "lscTuya.", errors,
+                "enabled", "host", "port", "deviceId", "localKey", "hasLocalKey",
+                "segments", "clockwise", "startOffset", "brightness", "saturation",
+                "smoothingMs", "maxFps", "changeThreshold", "autoActivate");
+
+            s.Enabled = OutputConfig.StrictBool(obj, "enabled", "lscTuya", errors);
+
+            if (!obj.TryGetProperty("host", out var host) || host.ValueKind != JsonValueKind.String)
+                errors.Add("lscTuya.host must be a string");
+            else
+            {
+                s.Host = HyperHdrSettings.CleanHost(host.GetString(), out string problem, "lscTuya.host");
+                if (problem != null) errors.Add(problem);
+            }
+
+            if (obj.TryGetProperty("port", out var p))
+            {
+                if (p.ValueKind == JsonValueKind.Number && p.TryGetInt32(out int pv) && pv >= 1 && pv <= 65535) s.Port = pv;
+                else errors.Add("lscTuya.port must be an integer 1..65535");
+            }
+
+            if (obj.TryGetProperty("deviceId", out var d) && d.ValueKind == JsonValueKind.String)
+                s.DeviceId = d.GetString().Trim();
+
+            if (obj.TryGetProperty("localKey", out var k) && k.ValueKind == JsonValueKind.String && k.GetString().Length > 0)
+                s.LocalKey = k.GetString();
+            else if (!string.IsNullOrEmpty(existingLocalKey))
+                s.LocalKey = existingLocalKey;
+
+            if (obj.TryGetProperty("segments", out var seg) && seg.ValueKind == JsonValueKind.Number && seg.TryGetInt32(out int segv) && segv >= 1 && segv <= 20)
+                s.Segments = segv;
+            if (obj.TryGetProperty("segments", out _) && (seg.ValueKind != JsonValueKind.Number || !seg.TryGetInt32(out int checkedSegments) || checkedSegments < 1 || checkedSegments > 20)) errors.Add("lscTuya.segments must be 1..20");
+            if (obj.TryGetProperty("clockwise", out var cw) && (cw.ValueKind == JsonValueKind.True || cw.ValueKind == JsonValueKind.False))
+                s.Clockwise = cw.GetBoolean();
+            if (obj.TryGetProperty("startOffset", out var so) && so.ValueKind == JsonValueKind.Number && so.TryGetInt32(out int sov) && sov >= 0 && sov <= 19)
+                s.StartOffset = sov;
+            if (obj.TryGetProperty("brightness", out var br) && br.ValueKind == JsonValueKind.Number)
+                s.Brightness = Math.Clamp(br.GetDouble(), 0.0, 1.0);
+            if (obj.TryGetProperty("saturation", out var sa) && sa.ValueKind == JsonValueKind.Number)
+                s.Saturation = Math.Clamp(sa.GetDouble(), 0.0, 2.0);
+            if (obj.TryGetProperty("smoothingMs", out var sm) && sm.ValueKind == JsonValueKind.Number && sm.TryGetInt32(out int smv) && smv >= 0 && smv <= 1000)
+                s.SmoothingMs = smv;
+            if (obj.TryGetProperty("maxFps", out var mf) && mf.ValueKind == JsonValueKind.Number && mf.TryGetInt32(out int mfv) && mfv >= 1 && mfv <= 25)
+                s.MaxFps = mfv;
+            if (obj.TryGetProperty("changeThreshold", out var ct) && ct.ValueKind == JsonValueKind.Number && ct.TryGetInt32(out int ctv) && ctv >= 0 && ctv <= 128)
+                s.ChangeThreshold = ctv;
+            if (obj.TryGetProperty("autoActivate", out var aa) && (aa.ValueKind == JsonValueKind.True || aa.ValueKind == JsonValueKind.False))
+                s.AutoActivate = aa.GetBoolean();
+
+            if (s.StartOffset >= s.Segments) errors.Add("lscTuya.startOffset must be less than segments");
+            if (s.Enabled)
+            {
+                if (string.IsNullOrEmpty(s.Host)) errors.Add("lscTuya.host est requis lorsque LSC / Tuya 3.5 est active");
+                if (string.IsNullOrEmpty(s.DeviceId)) errors.Add("lscTuya.deviceId est requis lorsque LSC / Tuya 3.5 est active");
+                if (string.IsNullOrEmpty(s.LocalKey) || Encoding.UTF8.GetByteCount(s.LocalKey) != 16)
+                    errors.Add("lscTuya.localKey doit comporter exactement 16 caracteres");
+            }
+            return s;
+        }
+
+        public void WriteJson(Utf8JsonWriter w, bool includeSecretKey)
+        {
+            w.WriteStartObject();
+            w.WriteBoolean("enabled", Enabled);
+            w.WriteString("host", Host);
+            w.WriteNumber("port", Port);
+            w.WriteString("deviceId", DeviceId);
+            if (includeSecretKey) w.WriteString("localKey", LocalKey);
+            else w.WriteBoolean("hasLocalKey", Encoding.UTF8.GetByteCount(LocalKey ?? "") == 16);
+            w.WriteNumber("segments", Segments);
+            w.WriteBoolean("clockwise", Clockwise);
+            w.WriteNumber("startOffset", StartOffset);
+            w.WriteNumber("brightness", Brightness);
+            w.WriteNumber("saturation", Saturation);
+            w.WriteNumber("smoothingMs", SmoothingMs);
+            w.WriteNumber("maxFps", MaxFps);
+            w.WriteNumber("changeThreshold", ChangeThreshold);
+            w.WriteBoolean("autoActivate", AutoActivate);
+            w.WriteEndObject();
         }
     }
 }

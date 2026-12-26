@@ -4,14 +4,26 @@
   "title": "ServiceCommandRequest",
   "description": "Command the UI sends to the service's local message port `ambilight.status`, with `ambilight.ui` as the reply port. A bundle of string key/values. The service replies with ServiceCommandReply.",
   "oneOf": [
-    { "$ref": "#/$defs/ServiceSimpleCommandRequest" },
-    { "$ref": "#/$defs/ServiceSetOutputsRequest" },
-    { "$ref": "#/$defs/ServiceSetCaptureRequest" }
+    {
+      "$ref": "#/$defs/ServiceSimpleCommandRequest"
+    },
+    {
+      "$ref": "#/$defs/ServiceSetOutputsRequest"
+    },
+    {
+      "$ref": "#/$defs/ServiceSetCaptureRequest"
+    }
   ],
   "$defs": {
     "ServiceCommand": {
       "title": "ServiceCommand",
-      "enum": ["pause", "resume", "rediscover"],
+      "enum": [
+        "pause",
+        "resume",
+        "rediscover",
+        "lsc-test-connection",
+        "lsc-test-colors"
+      ],
       "description": "Commands without arguments. `pause`: stop capture (state `paused`) until `resume`. `resume`: restart capture after `pause`. `rediscover`: probe for controllers now."
     },
     "ServiceSimpleCommandRequest": {
@@ -19,11 +31,20 @@
       "description": "A command without arguments.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["request", "command"],
+      "required": [
+        "request",
+        "command"
+      ],
       "properties": {
-        "request": { "const": "command" },
-        "command": { "$ref": "#/$defs/ServiceCommand" },
-        "id": { "$ref": "#/$defs/commandId" }
+        "request": {
+          "const": "command"
+        },
+        "command": {
+          "$ref": "#/$defs/ServiceCommand"
+        },
+        "id": {
+          "$ref": "#/$defs/commandId"
+        }
       }
     },
     "ServiceSetOutputsRequest": {
@@ -31,17 +52,29 @@
       "description": "`set-outputs`: turn the ESP32 and HyperHDR outputs on or off and set the HyperHDR target, live, and save that for the next start.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["request", "command", "outputs"],
+      "required": [
+        "request",
+        "command",
+        "outputs"
+      ],
       "properties": {
-        "request": { "const": "command" },
-        "command": { "const": "set-outputs" },
+        "request": {
+          "const": "command"
+        },
+        "command": {
+          "const": "set-outputs"
+        },
         "outputs": {
           "type": "string",
           "contentMediaType": "application/json",
-          "contentSchema": { "$ref": "outputs.schema.json" },
+          "contentSchema": {
+            "$ref": "outputs.schema.json"
+          },
           "description": "ServiceOutputs as a JSON string."
         },
-        "id": { "$ref": "#/$defs/commandId" }
+        "id": {
+          "$ref": "#/$defs/commandId"
+        }
       }
     },
     "ServiceSetCaptureRequest": {
@@ -49,17 +82,29 @@
       "description": "`set-capture`: set the capture delay, live, and save it for the next start.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["request", "command", "capture"],
+      "required": [
+        "request",
+        "command",
+        "capture"
+      ],
       "properties": {
-        "request": { "const": "command" },
-        "command": { "const": "set-capture" },
+        "request": {
+          "const": "command"
+        },
+        "command": {
+          "const": "set-capture"
+        },
         "capture": {
           "type": "string",
           "contentMediaType": "application/json",
-          "contentSchema": { "$ref": "capture.schema.json" },
+          "contentSchema": {
+            "$ref": "capture.schema.json"
+          },
           "description": "ServiceCaptureSettings as a JSON string."
         },
-        "id": { "$ref": "#/$defs/commandId" }
+        "id": {
+          "$ref": "#/$defs/commandId"
+        }
       }
     },
     "commandId": {

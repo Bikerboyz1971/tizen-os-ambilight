@@ -1,187 +1,292 @@
-// Outputs: where the screen colors go. Two independent outputs with their own switch: the ESP32
-// controllers the service discovers (UDP) and a HyperHDR server (TCP, host / port / priority).
-// Switches, "Apply and test" and the setup wizard send set-outputs; the service applies it
-// live and saves it on the TV. "Run setup again" opens the wizard over this screen.
-
 import '@ambilight/ui/tokens.css';
 import { useEffect, useState } from 'preact/hooks';
 import { BlinkIcon, Button, CheckIcon, ChipIcon, KeyHint, RefreshIcon, StatusDot, StatusPill, Switch } from '@ambilight/ui';
-import type { HyperHdrOutputStatus, OutputsStatus, ServiceOutputs } from '@ambilight/protocol';
+import type { LscTuyaOutputSettings, LscTuyaOutputStatus, OutputsStatus, ServiceOutputs } from '@ambilight/protocol';
 import { Footer } from '../components/Footer';
 import { type Controller, unreachable } from '../controllers';
 import type { ServiceLink } from '../data';
 import { EDGE_LEFT, type FocusGrid, step } from '../focus';
 import { controllerRow, controllerTitle, fps } from '../status';
 import {
-  type EditEnd, Field, type FieldId, type HyperHdrDraft, connectionLine, draftDirty, draftOf, fieldOf, outputsWith, settingsOf,
+  type EditEnd, Field, type FieldId, type HyperHdrDraft, connectionLine, draftDirty, draftOf, fieldOf, hostOf, outputsWith, settingsOf,
   useLastReply,
 } from './hyperhdr';
 import { Setup } from './Setup';
 import type { ScreenProps } from './types';
 import './outputs.css';
 
-/** How long "Apply and test" waits for the connection before showing an error. */
 const TEST_MS = 8000;
-/** "Blinking…" / "Searching…" on the buttons. */
-const FEEDBACK_MS = 3000;
-
-/** Desktop preview only: ?screen=outputs&setup=1 opens the wizard over the screen. */
+const FEEDBACK_MS = 3500;
 const devSetup = !window.tizen && new URLSearchParams(location.search).get('setup') === '1';
 
-const FIELDS: { id: FieldId; label: string; hint: string; numeric?: boolean }[] = [
+type TabMode = 'lsc' | 'legacy';
+type LscFieldId = 'host' | 'deviceId' | 'localKey' | 'segments' | 'startOffset' | 'brightness' | 'saturation' | 'smoothingMs' | 'maxFps';
+
+interface LscDraft {
+  host: string;
+  deviceId: string;
+  localKey: string;
+  segments: string;
+  clockwise: boolean;
+  startOffset: string;
+  brightness: string;
+  saturation: string;
+  smoothingMs: string;
+  maxFps: string;
+  autoActivate: boolean;
+}
+
+const defaultLscDraft = (s?: LscTuyaOutputSettings): LscDraft => ({
+  host: s?.host ?? '',
+  deviceId: s?.deviceId ?? '',
+  localKey: '',
+  segments: String(s?.segments ?? 20),
+  clockwise: s?.clockwise ?? true,
+  startOffset: String(s?.startOffset ?? 0),
+  brightness: String(Math.round((s?.brightness ?? 0.8) * 100)),
+  saturation: String(Math.round((s?.saturation ?? 1.0) * 100)),
+  smoothingMs: String(s?.smoothingMs ?? 180),
+  maxFps: String(s?.maxFps ?? 2),
+  autoActivate: s?.autoActivate ?? true,
+});
+
+const HDR_FIELDS: { id: FieldId; label: string; hint: string; numeric?: boolean }[] = [
   { id: 'host', label: 'Host', hint: 'IP or name of the server' },
   { id: 'port', label: 'Port', hint: 'Flatbuffers server · default 19400', numeric: true },
   { id: 'priority', label: 'Priority', hint: '50–250 · default 150', numeric: true },
 ];
 
-type Where = 'esp' | 'hdr' | 'blink';
-
-const OK_HINT: Record<string, string> = {
-  'run-setup': 'Run setup', 'esp-switch': 'On / off', 'hdr-switch': 'On / off', 'hdr-full': 'On / off',
-  'esp-blink': 'Blink', 'esp-search': 'Search', 'hdr-test': 'Test',
-};
-
 export function Outputs(p: ScreenProps) {
   const { link, controllers } = p;
   const status = link.kind === 'up' ? link.status : null;
   const outputs: OutputsStatus | null = status?.outputs ?? null;
+  const lscRuntime: LscTuyaOutputStatus | undefined = status?.lscTuya;
 
+  const [tab, setTab] = useState<TabMode>('lsc');
   const [setupOpen, setSetupOpen] = useState(devSetup);
-  const [focus, setFocus] = useState('esp-switch');
-  const [editing, setEditing] = useState<{ id: FieldId; before: string } | null>(null);
-  const [draft, setDraft] = useState<HyperHdrDraft | null>(null);
+  const [focus, setFocus] = useState('tab-lsc');
+  const [editingHdr, setEditingHdr] = useState<{ id: FieldId; before: string } | null>(null);
+  const [editingLsc, setEditingLsc] = useState<{ id: LscFieldId; before: string } | null>(null);
+  const [hdrDraft, setHdrDraft] = useState<HyperHdrDraft | null>(null);
+  const [lscDraft, setLscDraft] = useState<LscDraft>(() => defaultLscDraft(outputs?.lscTuya));
+  const [lscDirty, setLscDirty] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState<{ where: Where; text: string } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<string | null>(null);
   const [testUntil, setTestUntil] = useState(0);
-  const [feedback, setFeedback] = useState<{ id: string; text: string } | null>(null);
   const lastReplyAt = useLastReply(link);
 
-  // The draft follows the settings in effect until the user changes a field.
-  const saved = outputs?.hyperhdr ?? null;
-  const shown: HyperHdrDraft | null = draft ?? (saved ? draftOf(saved) : null);
-  const dirty = !!(shown && saved && draftDirty(shown, saved));
-  useEffect(() => { if (draft && saved && !editing && !draftDirty(draft, saved)) setDraft(null); }, [draft, saved?.host, saved?.port, saved?.priority, editing]);
+  useEffect(() => {
+    if (!lscDirty && !editingLsc && outputs?.lscTuya) {
+      setLscDraft(defaultLscDraft(outputs.lscTuya));
+    }
+  }, [outputs?.lscTuya, lscDirty, editingLsc]);
+
   useEffect(() => {
     if (!feedback) return;
     const t = setTimeout(() => setFeedback(null), FEEDBACK_MS);
     return () => clearTimeout(t);
   }, [feedback]);
 
+  const lscOn = !!outputs?.lscTuya?.enabled;
+  const hasSavedKey = !!outputs?.lscTuya?.hasLocalKey;
   const espOn = !!outputs?.esp32.enabled;
   const hdrOn = !!outputs?.hyperhdr.enabled;
-  /** A service older than 1.6.0 has no full frame: the switch isn't shown. */
-  const fullKnown = outputs?.hyperhdr.fullFrame !== undefined;
-  const fullOn = !!outputs?.hyperhdr.fullFrame;
-  const watching = Date.now() < testUntil;
+  const savedHdr = outputs?.hyperhdr ?? null;
+  const shownHdr: HyperHdrDraft | null = hdrDraft ?? (savedHdr ? draftOf(savedHdr) : null);
+  const hdrDirty = !!(shownHdr && savedHdr && draftDirty(shownHdr, savedHdr));
 
-  // ---------------------------------------------------------------- focus grid
-  // Left column: the ESP32 card; right column: HyperHDR. ◀ from the left column → rail.
+  // Grille de navigation telecommande Samsung
   const grid: FocusGrid = [
-    [{ id: 'run-setup', col: 2 }],
-    [{ id: 'esp-switch', col: 0 }, { id: 'hdr-switch', col: 2 }],
+    [{ id: 'tab-lsc', col: 0 }, { id: 'tab-legacy', col: 1 }, { id: 'run-setup', col: 2 }],
   ];
-  if (espOn) {
-    grid.push([
-      { id: 'esp-blink', col: 0, nav: { down: 'esp-blink' } },
-      { id: 'esp-search', col: 1, nav: { down: 'esp-search' } },
-      { id: 'hdr-host', col: 2 },
-    ]);
-  } else {
-    grid.push([{ id: 'hdr-host', col: 2, nav: { left: 'esp-switch' } }]);
-  }
-  const back = espOn ? 'esp-search' : 'esp-switch';
-  grid.push([{ id: 'hdr-port', col: 2, nav: { left: back } }]);
-  grid.push([{ id: 'hdr-priority', col: 2, nav: { left: back } }]);
-  grid.push([{ id: 'hdr-test', col: 2, nav: { left: back } }]);
-  if (fullKnown) grid.push([{ id: 'hdr-full', col: 2, nav: { left: back } }]);
-  const ids = grid.flat().map((it) => it.id);
-  const current = ids.includes(focus) ? focus : 'esp-switch';
-  useEffect(() => { if (current !== focus) setFocus(current); }, [current]);
 
-  // ---------------------------------------------------------------- actions
-  const apply = async (where: Where, label: string, next: ServiceOutputs) => {
+  if (tab === 'lsc') {
+    grid.push([{ id: 'lsc-switch', col: 0 }, { id: 'lsc-auto', col: 1 }, { id: 'lsc-dir', col: 2 }]);
+    grid.push([{ id: 'lf-host', col: 0 }, { id: 'lf-segments', col: 2 }]);
+    grid.push([{ id: 'lf-deviceId', col: 0 }, { id: 'lf-startOffset', col: 2 }]);
+    grid.push([{ id: 'lf-localKey', col: 0 }, { id: 'lf-brightness', col: 2 }]);
+    grid.push([{ id: 'lf-maxFps', col: 0 }, { id: 'lf-saturation', col: 2 }]);
+    grid.push([{ id: 'lsc-apply', col: 0 }, { id: 'lsc-test-conn', col: 1 }, { id: 'lsc-test-colors', col: 2 }, { id: 'lf-smoothingMs', col: 3 }]);
+  } else {
+    grid.push([{ id: 'esp-switch', col: 0 }, { id: 'hdr-switch', col: 2 }]);
+    if (espOn) {
+      grid.push([{ id: 'esp-blink', col: 0 }, { id: 'esp-search', col: 1 }, { id: 'hdr-host', col: 2 }]);
+    } else {
+      grid.push([{ id: 'hdr-host', col: 2, nav: { left: 'esp-switch' } }]);
+    }
+    const leftTarget = espOn ? 'esp-search' : 'esp-switch';
+    grid.push([{ id: 'hdr-port', col: 2, nav: { left: leftTarget } }]);
+    grid.push([{ id: 'hdr-priority', col: 2, nav: { left: leftTarget } }]);
+    grid.push([{ id: 'hdr-test', col: 2, nav: { left: leftTarget } }]);
+  }
+
+  const ids = grid.flat().map((it) => it.id);
+  const current = ids.includes(focus) ? focus : 'tab-lsc';
+  useEffect(() => { if (current !== focus) setFocus(current); }, [current, focus]);
+
+  const sendOutputs = async (label: string, next: ServiceOutputs): Promise<boolean> => {
     if (busy) return false;
     setBusy(label);
     setError(null);
     const r = await p.backend.service.setOutputs(next);
     setBusy(null);
-    if (!r.ok) setError({ where, text: r.error ?? 'The service did not take the settings' });
+    if (!r.ok) setError(r.error ?? 'Parametres refuses par le service');
     return r.ok;
   };
 
-  const toggleEsp = () => {
-    if (!outputs) return;
-    apply('esp', 'esp-switch', outputsWith(outputs, { esp32: { enabled: !espOn } }));
-  };
+  const buildLscPayload = (enabled: boolean, override?: Partial<LscDraft>): LscTuyaOutputSettings | string => {
+    const d = { ...lscDraft, ...override };
+    const cleanIp = hostOf(d.host);
+    const seg = parseInt(d.segments.trim(), 10);
+    const off = parseInt(d.startOffset.trim(), 10);
+    const br = parseInt(d.brightness.trim(), 10);
+    const sat = parseInt(d.saturation.trim(), 10);
+    const sm = parseInt(d.smoothingMs.trim(), 10);
+    const mf = parseInt(d.maxFps.trim(), 10);
 
-  // On: the form as shown (a host typed before switching on is used). Off: the settings in
-  // effect, the address is kept.
-  const toggleHdr = () => {
-    if (!outputs || !shown) return;
-    if (hdrOn) {
-      apply('hdr', 'hdr-switch', outputsWith(outputs, { hyperhdr: { ...outputs.hyperhdr, enabled: false } }));
-      return;
+    if (Number.isNaN(seg) || seg < 1 || seg > 20) return 'Nombre de segments : 1 a 20.';
+    if (Number.isNaN(off) || off < 0 || off >= seg) return `Point de depart : 0 a ${seg - 1}.`;
+    if (Number.isNaN(br) || br < 0 || br > 100) return 'Luminosite : 0 a 100 %.';
+    if (Number.isNaN(sat) || sat < 0 || sat > 200) return 'Saturation : 0 a 200 %.';
+    if (Number.isNaN(sm) || sm < 0 || sm > 1000) return 'Fluidite : 0 a 1000 ms.';
+    if (Number.isNaN(mf) || mf < 1 || mf > 25) return 'Frequence : 1 a 25 fps.';
+
+    const keyTrimmed = d.localKey;
+    if (keyTrimmed.length > 0 && keyTrimmed.length !== 16) {
+      return 'La cle locale Tuya doit comporter exactement 16 caracteres (laisser vide pour conserver celle enregistree).';
     }
-    const s = settingsOf(shown, true);
-    if (typeof s === 'string') { setError({ where: 'hdr', text: s }); return; }
-    apply('hdr', 'hdr-switch', outputsWith(outputs, { hyperhdr: s })).then((ok) => { if (ok) setTestUntil(Date.now() + TEST_MS); });
+    if (enabled && !cleanIp) return 'Saisissez l’adresse IP locale du boitier LSC.';
+    if (enabled && !d.deviceId.trim()) return 'Saisissez l’identifiant Tuya (Device ID).';
+    if (enabled && !hasSavedKey && keyTrimmed.length !== 16) return 'Saisissez la cle locale Tuya de 16 caracteres.';
+
+    return {
+      enabled,
+      host: cleanIp,
+      port: outputs?.lscTuya?.port ?? 6668,
+      deviceId: d.deviceId.trim(),
+      ...(keyTrimmed.length === 16 ? { localKey: keyTrimmed } : {}),
+      segments: seg,
+      clockwise: d.clockwise,
+      startOffset: off,
+      brightness: br / 100,
+      saturation: sat / 100,
+      smoothingMs: sm,
+      maxFps: mf,
+      changeThreshold: outputs?.lscTuya?.changeThreshold ?? 10,
+      autoActivate: d.autoActivate,
+    };
   };
 
-  const toggleFull = () => {
-    if (!outputs || !fullKnown) return;
-    apply('hdr', 'hdr-full', outputsWith(outputs, { hyperhdr: { ...outputs.hyperhdr, fullFrame: !fullOn } }));
+  const applyLsc = async (enable: boolean, patch?: Partial<LscDraft>): Promise<boolean> => {
+    if (!outputs) return false;
+    const built = buildLscPayload(enable, patch);
+    if (typeof built === 'string') { setError(built); return false; }
+    const ok = await sendOutputs('lsc', outputsWith(outputs, { lscTuya: built }));
+    if (ok) {
+      setLscDirty(false);
+      setLscDraft((cur) => ({ ...cur, ...patch, localKey: '' }));
+      setFeedback(enable ? 'LSC / Tuya 3.5 enregistre et actif' : 'LSC / Tuya 3.5 desactive (reglages conserves)');
+    }
+    return ok;
   };
 
-  const test = async () => {
-    if (!outputs || !shown) return;
-    if (hdrOn && !dirty) { setError(null); setTestUntil(Date.now() + TEST_MS); return; }
-    const s = settingsOf(shown, true);
-    if (typeof s === 'string') { setError({ where: 'hdr', text: s }); return; }
-    if (await apply('hdr', 'hdr-test', outputsWith(outputs, { hyperhdr: s }))) setTestUntil(Date.now() + TEST_MS);
-  };
-
-  const blink = async () => {
-    const targets = controllers.filter((c) => c.present && !unreachable(c));
-    if (!targets.length) { setError({ where: 'blink', text: 'No controller answers right now.' }); return; }
+  const runLscTest = async (cmd: 'lsc-test-connection' | 'lsc-test-colors', msg: string) => {
+    if (!lscOn || lscDirty) {
+      const ok = await applyLsc(true, cmd === 'lsc-test-connection' ? { autoActivate: false } : undefined);
+      if (!ok) return;
+    }
     setError(null);
-    setFeedback({ id: 'esp-blink', text: 'Blinking…' });
-    const results = await Promise.allSettled(targets.map((c) => p.backend.esp32(c.host).identify()));
-    const failed = results.map((r, i) => (r.status === 'rejected' ? `${targets[i].host}: ${r.reason instanceof Error ? r.reason.message : String(r.reason)}` : null)).filter(Boolean);
-    if (failed.length) setError({ where: 'blink', text: failed.join(' · ') });
+    setFeedback(msg);
+    const r = await p.backend.service.command(cmd);
+    if (!r.ok) setError(r.error ?? 'Commande refusee par le service');
   };
 
-  const search = async () => {
-    setError(null);
-    setFeedback({ id: 'esp-search', text: 'Searching…' });
-    const r = await p.backend.service.command('rediscover');
-    if (!r.ok) setError({ where: 'esp', text: r.error ?? 'The search did not start' });
+  const updateLscField = (id: LscFieldId, val: string) => {
+    setLscDirty(true);
+    setLscDraft((cur) => ({ ...cur, [id]: val }));
   };
 
-  const startEdit = (id: FieldId) => {
-    if (!shown) return;
-    if (!draft) setDraft(shown);
-    if (error?.where === 'hdr') setError(null);
-    setEditing({ id, before: shown[id] });
-  };
-  const endEdit = (how: EditEnd) => {
-    if (!editing) return;
-    if (how === 'cancel' && draft) setDraft({ ...draft, [editing.id]: editing.before });
-    setEditing(null);
+  const endEditLsc = (how: EditEnd) => {
+    if (!editingLsc) return;
+    if (how === 'cancel') setLscDraft((cur) => ({ ...cur, [editingLsc.id]: editingLsc.before }));
+    const prevId = `lf-${editingLsc.id}`;
+    setEditingLsc(null);
     if (how === 'up' || how === 'down') {
-      const next = step(grid, `hdr-${editing.id}`, how);
+      const next = step(grid, prevId, how);
       if (next && next !== EDGE_LEFT) setFocus(next);
     }
   };
 
-  const ok = (id: string) => {
+  const endEditHdr = (how: EditEnd) => {
+    if (!editingHdr) return;
+    if (how === 'cancel' && hdrDraft) setHdrDraft({ ...hdrDraft, [editingHdr.id]: editingHdr.before });
+    const prevId = `hdr-${editingHdr.id}`;
+    setEditingHdr(null);
+    if (how === 'up' || how === 'down') {
+      const next = step(grid, prevId, how);
+      if (next && next !== EDGE_LEFT) setFocus(next);
+    }
+  };
+
+  const onOk = async (id: string) => {
+    if (id === 'tab-lsc') { setTab('lsc'); setError(null); return; }
+    if (id === 'tab-legacy') { setTab('legacy'); setError(null); return; }
     if (id === 'run-setup') { setSetupOpen(true); return; }
-    if (id === 'esp-switch') toggleEsp();
-    else if (id === 'hdr-switch') toggleHdr();
-    else if (id === 'esp-blink') blink();
-    else if (id === 'esp-search') search();
-    else if (id === 'hdr-test') test();
-    else if (id === 'hdr-full') toggleFull();
-    else if (id.startsWith('hdr-')) startEdit(id.slice(4) as FieldId);
+
+    if (id === 'lsc-switch') { await applyLsc(!lscOn); return; }
+    if (id === 'lsc-auto') {
+      const next = !lscDraft.autoActivate;
+      setLscDraft((c) => ({ ...c, autoActivate: next }));
+      setLscDirty(true);
+      if (lscOn) await applyLsc(true, { autoActivate: next });
+      return;
+    }
+    if (id === 'lsc-dir') {
+      const next = !lscDraft.clockwise;
+      setLscDraft((c) => ({ ...c, clockwise: next }));
+      setLscDirty(true);
+      if (lscOn) await applyLsc(true, { clockwise: next });
+      return;
+    }
+    if (id === 'lsc-apply') { await applyLsc(true); return; }
+    if (id === 'lsc-test-conn') { await runLscTest('lsc-test-connection', 'Test de connexion TCP 6668 / session Tuya 3.5…'); return; }
+    if (id === 'lsc-test-colors') { await runLscTest('lsc-test-colors', 'Test multizone DPS 61 (Rouge/Vert/Jaune/Bleu)…'); return; }
+    if (id.startsWith('lf-')) {
+      const fid = id.slice(3) as LscFieldId;
+      setError(null);
+      setEditingLsc({ id: fid, before: lscDraft[fid] });
+      return;
+    }
+
+    // Actions ESP32 / HyperHDR existantes preservees
+    if (id === 'esp-switch' && outputs) {
+      await sendOutputs('esp', outputsWith(outputs, { esp32: { enabled: !espOn } }));
+    } else if (id === 'esp-blink') {
+      const targets = controllers.filter((c) => c.present && !unreachable(c));
+      if (!targets.length) { setError('Aucun controleur ESP32 ne repond.'); return; }
+      setFeedback('Clignotement ESP32…');
+      await Promise.allSettled(targets.map((c) => p.backend.esp32(c.host).identify()));
+    } else if (id === 'esp-search') {
+      setFeedback('Recherche UDP…');
+      await p.backend.service.command('rediscover');
+    } else if (id === 'hdr-switch' && outputs && shownHdr) {
+      if (hdrOn) await sendOutputs('hdr', outputsWith(outputs, { hyperhdr: { ...outputs.hyperhdr, enabled: false } }));
+      else {
+        const s = settingsOf(shownHdr, true);
+        if (typeof s === 'string') setError(s);
+        else if (await sendOutputs('hdr', outputsWith(outputs, { hyperhdr: s }))) setTestUntil(Date.now() + TEST_MS);
+      }
+    } else if (id === 'hdr-test' && outputs && shownHdr) {
+      if (hdrOn && !hdrDirty) { setTestUntil(Date.now() + TEST_MS); return; }
+      const s = settingsOf(shownHdr, true);
+      if (typeof s === 'string') setError(s);
+      else if (await sendOutputs('hdr', outputsWith(outputs, { hyperhdr: s }))) setTestUntil(Date.now() + TEST_MS);
+    } else if (id.startsWith('hdr-') && shownHdr) {
+      const fid = id.slice(4) as FieldId;
+      if (!hdrDraft) setHdrDraft(shownHdr);
+      setEditingHdr({ id: fid, before: shownHdr[fid] });
+    }
   };
 
   if (setupOpen) {
@@ -189,9 +294,8 @@ export function Outputs(p: ScreenProps) {
   }
 
   p.bindKeys((key) => {
-    // While a field is edited its input gets the keys; this only sees what it lets through.
-    if (editing) return true;
-    if (key === 'ok') { ok(current); return true; }
+    if (editingLsc || editingHdr) return true;
+    if (key === 'ok') { void onOk(current); return true; }
     if (key === 'back') return false;
     const next = step(grid, current, key);
     if (next === EDGE_LEFT) return 'rail';
@@ -200,218 +304,219 @@ export function Outputs(p: ScreenProps) {
   });
 
   const f = (id: string) => p.active && current === id;
+  const lscActive = lscRuntime && lscRuntime.enabled ? lscRuntime : null;
+  const lscTone = !lscActive ? 'off' : lscActive.sessionReady ? 'ok' : lscActive.lastError ? 'bad' : 'warn';
+  const lscStateTitle = !lscActive
+    ? 'Desactive'
+    : lscActive.sessionReady
+      ? `Connecte · Session Tuya 3.5 active (${lscActive.endpoint})`
+      : lscActive.connected
+        ? `Negociation de session 3.5… (${lscActive.endpoint})`
+        : `Hors ligne (${lscActive.endpoint})`;
+  const lscDiag = lscActive
+    ? `Trames envoyees : ${lscActive.framesSent} · Commandes DPS 61 : ${lscActive.commandsSent} · Ignorees : ${lscActive.framesDropped} · Erreurs 904/905/914 : ${lscActive.err904} / ${lscActive.err905} / ${lscActive.err914}${lscActive.lastError ? ` · ${lscActive.lastError}` : ''}`
+    : 'Saisissez IP, Device ID et Cle locale (stockee uniquement dans le repertoire prive de la TV).';
 
-  // ---------------------------------------------------------------- view
   const esp = status?.esp32;
   const listed = !esp?.enabled ? [] : controllers.filter((c) => c.present === esp.hosts.length > 0);
-  const compact = listed.length > 1;
-  const espSub = !status ? 'The Ambilight service is not running'
-    : !espOn ? 'Off · nothing is sent to the controllers'
-      : !listed.length ? 'Found automatically · searching the network'
-        : `Found automatically · ${listed.filter((c) => c.present).length} on this network`;
-
-  const conn = connectionLine(link, lastReplyAt, watching);
-  const testLabel = busy === 'hdr-test' ? 'Applying…' : !hdrOn ? 'Turn on and test' : dirty ? 'Apply and test' : 'Test connection';
+  const connHdr = connectionLine(link, lastReplyAt, Date.now() < testUntil);
 
   return (
     <main class="main outputs">
       <header class="header">
         <div class="header-titles">
-          <h1>Outputs</h1>
-          <p class="subtitle">Where the screen colors go · both can run at the same time</p>
+          <h1>Outputs · Controleurs</h1>
+          <p class="subtitle">Type de controleur : LSC / Tuya 3.5 direct ou ESP32 / HyperHDR</p>
         </div>
         <div class="out-header-aside">
-          <span class="out-chip"><span class="out-chip-check"><CheckIcon size={20} /></span>Changes apply at once, no reinstall</span>
-          <Button focused={f('run-setup')} icon={<RefreshIcon size={22} />} tabIndex={-1}>Run setup again</Button>
+          <Button variant={tab === 'lsc' ? 'primary' : undefined} focused={f('tab-lsc')} tabIndex={-1}>LSC / Tuya 3.5</Button>
+          <Button variant={tab === 'legacy' ? 'primary' : undefined} focused={f('tab-legacy')} tabIndex={-1}>ESP32 & HyperHDR</Button>
+          <Button focused={f('run-setup')} icon={<RefreshIcon size={22} />} tabIndex={-1}>Assistant</Button>
         </div>
       </header>
 
-      <div class="out-cards">
-        <section class="out-card" aria-labelledby="out-esp">
-          <div class="out-card-head">
-            <span class="out-icon"><ChipIcon size={34} /></span>
-            <div class="out-card-titles">
-              <h2 id="out-esp">LED controllers (ESP32)</h2>
-              <span class="out-card-sub">{espSub}</span>
-            </div>
-            <div class={`out-switch${f('esp-switch') ? ' focused' : ''}`} role="switch" aria-checked={espOn} aria-labelledby="out-esp">
-              <Switch on={espOn} accent />
-            </div>
-          </div>
-          {error?.where === 'esp' && <p class="out-error" role="alert">{error.text}</p>}
+      {error && <p class="out-error" role="alert">{error}</p>}
+      {feedback && !error && <div class="out-chip"><span class="out-chip-check"><CheckIcon size={20} /></span>{feedback}</div>}
 
-          {espOn ? (
-            <>
-              <ul class="out-controllers" aria-label="Found controllers">
-                {listed.length ? listed.slice(0, 4).map((c, i) => (
-                  <ControllerItem key={c.host} c={c} title={controllerTitle(i, listed.length)} compact={compact} link={link} />
-                )) : (
-                  <li class="out-controller out-empty">
-                    <span class="out-empty-title">No controller found yet</span>
-                    <span class="out-card-sub">The TV keeps searching every 10 s.</span>
-                  </li>
-                )}
-              </ul>
-              <div class="out-buttons">
-                <Button block focused={f('esp-blink')} icon={<BlinkIcon size={24} />} tabIndex={-1}>
-                  {feedback?.id === 'esp-blink' ? feedback.text : 'Blink to identify'}
-                </Button>
-                <Button block focused={f('esp-search')} icon={<RefreshIcon size={24} />} tabIndex={-1}>
-                  {feedback?.id === 'esp-search' ? feedback.text : 'Search again'}
-                </Button>
+      {tab === 'lsc' ? (
+        <div class="out-cards">
+          <section class="out-card" aria-labelledby="out-lsc-conn">
+            <div class="out-card-head">
+              <span class="out-icon"><ChipIcon size={34} /></span>
+              <div class="out-card-titles">
+                <h2 id="out-lsc-conn">LSC / Tuya 3.5 (Connexion & Securite)</h2>
+                <span class="out-card-sub">TCP 6668 local · AES-128-GCM · Cle locale masquee</span>
               </div>
-              {error?.where === 'blink' && <p class="out-error" role="alert">{error.text}</p>}
-            </>
-          ) : (
-            <div class="out-off">
-              <span class="out-empty-title">Switched off</span>
-              <span class="out-card-sub">The TV sends no colors to the controllers. Switch it on to use the strip behind the TV.</span>
+              <div class={`out-switch${f('lsc-switch') ? ' focused' : ''}`} role="switch" aria-checked={lscOn}>
+                <Switch on={lscOn} accent />
+              </div>
             </div>
-          )}
 
-          <div class="out-help">
-            <h3>A controller is missing?</h3>
-            <p>It must be on the same Wi-Fi as the TV. A new one opens the hotspot “ambilight-setup” for a phone. New controllers appear within 30 s.</p>
-          </div>
-          <p class="out-note">Switched off, nothing goes to the controllers and Home never reports a missing one.</p>
-        </section>
-
-        <section class="out-card" aria-labelledby="out-hdr">
-          <div class="out-card-head">
-            <span class="out-icon"><ServerIcon /></span>
-            <div class="out-card-titles">
-              <h2 id="out-hdr">HyperHDR</h2>
-              <span class="out-card-sub">WLED, Philips Hue and other lights through a server</span>
+            <div class="out-fields">
+              <Field id="lf-host" label="Adresse IP boitier LSC" hint="Ex. IP locale 2.4 GHz sur le meme routeur"
+                value={lscDraft.host} focused={f('lf-host')} editing={editingLsc?.id === 'host'}
+                onInput={(v) => updateLscField('host', v)} onEnd={endEditLsc} />
+              <Field id="lf-deviceId" label="Identifiant Tuya" hint="Device ID du controleur LSC"
+                value={lscDraft.deviceId} focused={f('lf-deviceId')} editing={editingLsc?.id === 'deviceId'}
+                onInput={(v) => updateLscField('deviceId', v)} onEnd={endEditLsc} />
+              <Field id="lf-localKey" label="Cle locale Tuya" masked maxLen={16}
+                hint={hasSavedKey ? 'Cle deja enregistree · laisser vide pour la garder' : '16 caracteres exacts requis'}
+                value={lscDraft.localKey} focused={f('lf-localKey')} editing={editingLsc?.id === 'localKey'}
+                onInput={(v) => updateLscField('localKey', v)} onEnd={endEditLsc} />
+              <Field id="lf-maxFps" label="Frequence max (FPS)" numeric hint="Cadence cible ; TEST 4 commandes/s maximum"
+                value={lscDraft.maxFps} focused={f('lf-maxFps')} editing={editingLsc?.id === 'maxFps'}
+                onInput={(v) => updateLscField('maxFps', v)} onEnd={endEditLsc} />
             </div>
-            <div class={`out-switch${f('hdr-switch') ? ' focused' : ''}`} role="switch" aria-checked={hdrOn} aria-labelledby="out-hdr">
-              <Switch on={hdrOn} accent />
-            </div>
-          </div>
 
-          <div class="out-fields">
-            {FIELDS.map((it) => (
-              <Field
-                key={it.id}
-                id={`hdr-${it.id}`}
-                label={it.label}
-                hint={it.hint}
-                numeric={it.numeric}
-                value={shown?.[it.id] ?? ''}
-                pending={!!(shown && saved && fieldOf(shown, it.id) !== draftOf(saved)[it.id])}
-                focused={f(`hdr-${it.id}`)}
-                editing={editing?.id === it.id}
-                onInput={(v) => setDraft({ ...(draft ?? shown!), [it.id]: v })}
-                onEnd={endEdit}
-              />
-            ))}
-          </div>
-
-          <div class="out-conn" role="status">
-            <StatusDot tone={conn.tone} />
-            <span class="out-conn-text">
-              <span class={`out-conn-title tone-${conn.tone}`}>{conn.title}</span>
-              <span class="out-card-sub">{conn.detail}</span>
-            </span>
-            <Button focused={f('hdr-test')} icon={<ArrowIcon />} tabIndex={-1}>{testLabel}</Button>
-          </div>
-          {error?.where === 'hdr' && <p class="out-error" role="alert">{error.text}</p>}
-
-          {fullKnown && (
-            <div class={`out-full${f('hdr-full') ? ' focused' : ''}`}>
+            <div class="out-conn" role="status">
+              <StatusDot tone={lscTone} />
               <span class="out-conn-text">
-                <span class="out-full-title" id="out-hdr-full">Full picture <span class="out-tag">Experimental</span></span>
-                <span class="out-card-sub">{fullLine(status?.hyperhdr, fullOn)}</span>
+                <span class={`out-conn-title tone-${lscTone}`}>{lscStateTitle}</span>
+                <span class="out-card-sub">{lscDiag}</span>
               </span>
-              <div class="out-switch" role="switch" aria-checked={fullOn} aria-labelledby="out-hdr-full">
-                <Switch on={fullOn} accent />
+            </div>
+
+            <div class="out-buttons">
+              <Button variant="primary" block focused={f('lsc-apply')} tabIndex={-1}>
+                {busy === 'lsc' ? 'Enregistrement…' : 'Enregistrer & Activer'}
+              </Button>
+              <Button block focused={f('lsc-test-conn')} icon={<RefreshIcon size={22} />} tabIndex={-1}>Tester connexion</Button>
+            </div>
+          </section>
+
+          <section class="out-card" aria-labelledby="out-lsc-cal">
+            <div class="out-card-head">
+              <div class="out-card-titles">
+                <h2 id="out-lsc-cal">Calibration & Rendu Bandeau</h2>
+                <span class="out-card-sub">Segments DPS 61, orientation, luminosite, saturation et fluidite</span>
+              </div>
+              <Button focused={f('lsc-auto')} tabIndex={-1}>
+                Auto TV : {lscDraft.autoActivate ? 'Oui' : 'Non'}
+              </Button>
+              <Button focused={f('lsc-dir')} tabIndex={-1}>
+                Sens : {lscDraft.clockwise ? 'Horaire' : 'Anti-horaire'}
+              </Button>
+            </div>
+
+            <div class="out-fields">
+              <Field id="lf-segments" label="Nombre de segments" numeric hint="1–20 zones independantes (ex. 20)"
+                value={lscDraft.segments} focused={f('lf-segments')} editing={editingLsc?.id === 'segments'}
+                onInput={(v) => updateLscField('segments', v)} onEnd={endEditLsc} />
+              <Field id="lf-startOffset" label="Point de depart" numeric hint="Decalage zone 1 (0 = coin haut-gauche)"
+                value={lscDraft.startOffset} focused={f('lf-startOffset')} editing={editingLsc?.id === 'startOffset'}
+                onInput={(v) => updateLscField('startOffset', v)} onEnd={endEditLsc} />
+              <Field id="lf-brightness" label="Luminosite (%)" numeric hint="0–100 %"
+                value={lscDraft.brightness} focused={f('lf-brightness')} editing={editingLsc?.id === 'brightness'}
+                onInput={(v) => updateLscField('brightness', v)} onEnd={endEditLsc} />
+              <Field id="lf-saturation" label="Saturation (%)" numeric hint="0–200 % (100 = neutre)"
+                value={lscDraft.saturation} focused={f('lf-saturation')} editing={editingLsc?.id === 'saturation'}
+                onInput={(v) => updateLscField('saturation', v)} onEnd={endEditLsc} />
+              <Field id="lf-smoothingMs" label="Fluidite / Lissage (ms)" numeric hint="0–1000 ms (180 ms conseille)"
+                value={lscDraft.smoothingMs} focused={f('lf-smoothingMs')} editing={editingLsc?.id === 'smoothingMs'}
+                onInput={(v) => updateLscField('smoothingMs', v)} onEnd={endEditLsc} />
+            </div>
+
+            <div class="out-buttons">
+              <Button block focused={f('lsc-test-colors')} icon={<BlinkIcon size={22} />} tabIndex={-1}>
+                Tester couleurs des zones (6 s)
+              </Button>
+            </div>
+          </section>
+        </div>
+      ) : (
+        <div class="out-cards">
+          <section class="out-card" aria-labelledby="out-esp">
+            <div class="out-card-head">
+              <span class="out-icon"><ChipIcon size={34} /></span>
+              <div class="out-card-titles">
+                <h2 id="out-esp">LED controllers (ESP32)</h2>
+                <span class="out-card-sub">{espOn ? 'Decouverte automatique UDP 9003' : 'Desactive'}</span>
+              </div>
+              <div class={`out-switch${f('esp-switch') ? ' focused' : ''}`} role="switch" aria-checked={espOn}>
+                <Switch on={espOn} accent />
               </div>
             </div>
-          )}
+            {espOn && (
+              <>
+                <ul class="out-controllers">
+                  {listed.length ? listed.slice(0, 3).map((c, i) => (
+                    <ControllerItem key={c.host} c={c} title={controllerTitle(i, listed.length)} link={link} />
+                  )) : (
+                    <li class="out-controller out-empty"><span class="out-empty-title">Aucun ESP32 detecte</span></li>
+                  )}
+                </ul>
+                <div class="out-buttons">
+                  <Button block focused={f('esp-blink')} icon={<BlinkIcon size={24} />} tabIndex={-1}>Blink</Button>
+                  <Button block focused={f('esp-search')} icon={<RefreshIcon size={24} />} tabIndex={-1}>Search again</Button>
+                </div>
+              </>
+            )}
+          </section>
 
-          <p class="out-note bottom">Switched off, the address is kept and nothing is sent to the server. A lower priority number wins over other HyperHDR sources.</p>
-        </section>
-      </div>
+          <section class="out-card" aria-labelledby="out-hdr">
+            <div class="out-card-head">
+              <div class="out-card-titles">
+                <h2 id="out-hdr">HyperHDR</h2>
+                <span class="out-card-sub">Serveur externe FlatBuffers TCP</span>
+              </div>
+              <div class={`out-switch${f('hdr-switch') ? ' focused' : ''}`} role="switch" aria-checked={hdrOn}>
+                <Switch on={hdrOn} accent />
+              </div>
+            </div>
+            <div class="out-fields">
+              {HDR_FIELDS.map((it) => (
+                <Field key={it.id} id={`hdr-${it.id}`} label={it.label} hint={it.hint} numeric={it.numeric}
+                  value={shownHdr?.[it.id] ?? ''}
+                  pending={!!(shownHdr && savedHdr && fieldOf(shownHdr, it.id) !== draftOf(savedHdr)[it.id])}
+                  focused={f(`hdr-${it.id}`)} editing={editingHdr?.id === it.id}
+                  onInput={(v) => setHdrDraft({ ...(hdrDraft ?? shownHdr!), [it.id]: v })} onEnd={endEditHdr} />
+              ))}
+            </div>
+            <div class="out-conn" role="status">
+              <StatusDot tone={connHdr.tone} />
+              <span class="out-conn-text">
+                <span class={`out-conn-title tone-${connHdr.tone}`}>{connHdr.title}</span>
+                <span class="out-card-sub">{connHdr.detail}</span>
+              </span>
+              <Button focused={f('hdr-test')} tabIndex={-1}>Apply & test</Button>
+            </div>
+          </section>
+        </div>
+      )}
 
       <Footer>
-        {editing ? (
+        {(editingLsc || editingHdr) ? (
           <>
-            <KeyHint k="OK">Done</KeyHint>
-            <KeyHint k="↩">Cancel</KeyHint>
-            <KeyHint k="▲▼">Done, next field</KeyHint>
+            <KeyHint k="OK">Valider</KeyHint>
+            <KeyHint k="↩">Annuler</KeyHint>
+            <KeyHint k="▲▼">Champ suivant</KeyHint>
           </>
         ) : (
           <>
-            <KeyHint k="OK">{OK_HINT[current] ?? 'Edit'}</KeyHint>
-            <KeyHint k="▲▼">Move</KeyHint>
-            <KeyHint k="◀▶">Other output</KeyHint>
-            <KeyHint k="↩">Back</KeyHint>
+            <KeyHint k="OK">Action / Editer</KeyHint>
+            <KeyHint k="◀▶▲▼">Naviguer</KeyHint>
+            <KeyHint k="↩">Menu</KeyHint>
           </>
         )}
-        <span class="footer-note">Saved on the TV · used right away</span>
+        <span class="footer-note">Service Tizen autonome en arriere-plan (meme interface fermee)</span>
       </Footer>
     </main>
   );
 }
 
-function ControllerItem({ c, title, compact, link }: { c: Controller; title: string; compact: boolean; link: ServiceLink }) {
+function ControllerItem({ c, title, link }: { c: Controller; title: string; link: ServiceLink }) {
   const status = link.kind === 'up' ? link.status : null;
   const row = controllerRow(c, title, status, null);
   const value = row.value === 'Streaming' && status ? `Streaming · ${Math.round(+fps(status.capture))} fps` : row.value;
-  const kind = c.config ? `ESP32 · ${c.config.num_leds} LEDs` : 'ESP32';
-  const rssi = c.status?.connected ? c.status.rssi : null;
   return (
-    <li class={`out-controller${compact ? ' compact' : ''}`}>
+    <li class="out-controller compact">
       <div class="out-controller-head">
         <div class="out-card-titles">
           <span class="out-controller-name">{title}</span>
-          <span class="out-card-sub">{compact ? `${kind} · ${c.host}` : kind}</span>
+          <span class="out-card-sub">{c.host}</span>
         </div>
         <StatusPill tone={row.tone}>{value}</StatusPill>
       </div>
-      {!compact && (
-        <dl class="out-facts">
-          <div><dt>Address</dt><dd class="ui-num">{c.host}</dd></div>
-          <div><dt>Wi-Fi</dt><dd class="ui-num">{rssi == null ? '—' : <>{`${rssi} dBm`.replace('-', '−')}<Bars rssi={rssi} /></>}</dd></div>
-          <div><dt>Firmware</dt><dd class="ui-num">{c.status?.version ? `v${c.status.version}` : '—'}</dd></div>
-        </dl>
-      )}
     </li>
   );
 }
-
-/** The full-picture switch's line: what it does, or what HyperHDR gets now. */
-function fullLine(h: HyperHdrOutputStatus | undefined, on: boolean): string {
-  if (!on) return 'Sends HyperHDR the whole video picture instead of the screen edges. Uses more CPU; menus and protected video use the edges.';
-  if (!h?.enabled) return 'On · used while HyperHDR is on';
-  if (h.image === 'picture') return `On · HyperHDR gets the video picture · ${h.pictures ?? 0} sent`;
-  const why: Record<string, string> = {
-    disconnected: 'waits for HyperHDR to connect',
-    noPicture: 'no video right now (a menu, this app, protected video, or no video capture on this TV)',
-    dark: 'the video capture shows black while the TV shows a picture (protected video)',
-    starting: 'switching to the video picture',
-  };
-  return `On · edges for now: ${why[h.edgesWhy ?? 'noPicture']}`;
-}
-
-const SIGNAL = ['Weak signal', 'Fair signal', 'Good signal', 'Excellent signal'];
-
-function Bars({ rssi }: { rssi: number }) {
-  const n = rssi >= -50 ? 4 : rssi >= -60 ? 3 : rssi >= -70 ? 2 : 1;
-  return (
-    <span class="out-bars" role="img" aria-label={SIGNAL[n - 1]}>
-      {[5, 9, 13, 18].map((h, i) => <span key={h} class={i < n ? 'on' : ''} style={`height:${h}px`} />)}
-    </span>
-  );
-}
-
-const ServerIcon = () => (
-  <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-    <rect x="3" y="3" width="18" height="6" rx="1.5" /><rect x="3" y="12" width="18" height="6" rx="1.5" /><path d="M7 6h.01M7 15h.01M12 18v3M8 21h8" />
-  </svg>
-);
-
-const ArrowIcon = () => (
-  <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-    <path d="M5 12h14" /><polyline points="13 6 19 12 13 18" />
-  </svg>
-);

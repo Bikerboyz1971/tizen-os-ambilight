@@ -1,0 +1,40 @@
+name: Tizen LSC TEST
+on:
+  push:
+    branches: [test-lsc]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  checks:
+    if: github.ref == 'refs/heads/test-lsc'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - run: npm ci
+      - run: npm run protocol:check && npm run protocol:type-check && npm run protocol:test
+      - name: Tizen API 6 compile check
+        run: dotnet build .github/tv-service-check/ServiceCheck.csproj -warnaserror:CS0168,CS0219,CS0162
+      - name: C# tests including LSC wire vectors
+        working-directory: .github/tv-service-check/Tests
+        run: dotnet run
+      - name: Contract tests
+        run: |
+          dir=.github/tv-service-check/Tests/out/contract
+          node protocol/scripts/validate.mjs service/status "$dir"/status.*.json
+          node protocol/scripts/validate.mjs service/command-result "$dir"/command-result.*.json
+          node protocol/scripts/validate.mjs service/command-reply "$dir"/command-reply.*.json
+  package:
+    needs: checks
+    uses: ./.github/workflows/tv-package.yml

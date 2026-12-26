@@ -22,5 +22,21 @@
     "imageWidth": 64,      // size of the image synthesised from the edge samples
     "imageHeight": 36,
     "fullFrame": false     // experimental: send the video itself (160×90) when there is a picture (docs/HYPERHDR.md)
+  },
+  "lscTuya": {
+    "enabled": false,
+    "host": "",
+    "port": 6668,
+    "deviceId": "",
+    "localKey": "",
+    "segments": 20,
+    "clockwise": true,
+    "startOffset": 0,
+    "brightness": 0.8,
+    "saturation": 1.0,
+    "smoothingMs": 180,
+    "maxFps": 2,
+    "changeThreshold": 10,
+    "autoActivate": true
   }
 }

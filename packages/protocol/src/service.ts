@@ -1,15 +1,7 @@
-// TV UI ↔ TV service messages over Tizen MessagePort (protocol/schemas/service).
-//
-//   const local = tizen.messageport.requestLocalMessagePort(constants.messagePort.uiPort)
-//   local.addMessagePortListener((data) => { const reply = parseServiceReply(data); … })
-//   tizen.messageport
-//     .requestRemoteMessagePort(constants.tvApp.serviceAppId, constants.messagePort.servicePort)
-//     .sendMessage(buildStatusRequest(), local)
 import { constants } from './generated/constants.ts'
 import { CaptureDelaySourceValues, CaptureFailureValues, CaptureStateValues, OutputsSourceValues, ServiceCommandValues } from './generated/types.ts'
-import type { ServiceCaptureSettings, ServiceCommand, ServiceCommandResult, ServiceOutputs, ServiceStatus } from './generated/types.ts'
+import type { LscTuyaOutputSettings, ServiceCaptureSettings, ServiceCommand, ServiceCommandResult, ServiceOutputs, ServiceStatus } from './generated/types.ts'
 
-/** One entry of a MessagePort message, as tizen.messageport sends and delivers it. */
 export interface MessagePortDataItem {
   key: string
   value: string | string[] | number[] | number[][]
@@ -17,27 +9,15 @@ export interface MessagePortDataItem {
 
 export type ServiceReply =
   | { kind: 'status'; status: ServiceStatus }
-  /** `id`: the command request's id, echoed by the service; null if the request had none. */
   | { kind: 'result'; id: string | null; result: ServiceCommandResult }
 
-/** Options of a command request. */
 export interface CommandRequestOptions {
-  /**
-   * Request id (at most 64 characters), echoed in the reply's `id`, so a reply that arrives
-   * late can be matched to its request. Left out: the reply has no id either.
-   */
   id?: string
 }
 
-/** Longest request id the service accepts (command-request.schema.json `commandId`). */
 export const MAX_COMMAND_ID_LENGTH = 64
 
-/** A reply that doesn't match protocol/schemas/service. */
 export class ServiceReplyError extends Error {
-  /**
-   * Which reply was malformed, a `status` or a `result` one (e.g. to fail the pending command
-   * on a bad `result`); null when that isn't known (a message with both keys).
-   */
   readonly reply: ServiceReply['kind'] | null
 
   constructor(message: string, reply: ServiceReply['kind'] | null = null) {
@@ -49,12 +29,10 @@ export class ServiceReplyError extends Error {
 
 const mp = constants.messagePort
 
-/** {request: "status"} — the service answers with a `status` reply. */
 export function buildStatusRequest(): MessagePortDataItem[] {
   return [{ key: mp.requestKey, value: 'status' }]
 }
 
-/** {request: "command", command, id?} — the service answers with a `result` reply. */
 export function buildCommandRequest(command: ServiceCommand, options: CommandRequestOptions = {}): MessagePortDataItem[] {
   if (!(ServiceCommandValues as readonly string[]).includes(command)) {
     throw new TypeError(`Unknown service command: ${String(command)}`)
@@ -66,15 +44,30 @@ export function buildCommandRequest(command: ServiceCommand, options: CommandReq
   ]
 }
 
-/**
- * {request: "command", command: "set-outputs", outputs: "<JSON>", id?} — turns the outputs on or
- * off and sets the HyperHDR target, live, and saves it on the TV. Only the keys of
- * ServiceOutputs are sent (extra properties of the object are left out). The service checks
- * the values (e.g. a host while HyperHDR is enabled) and answers ok: false if one is invalid;
- * this throws TypeError only for what isn't ServiceOutputs at all.
- */
+function sanitizeLscTuya(lsc: LscTuyaOutputSettings): LscTuyaOutputSettings {
+  if (typeof lsc.enabled !== 'boolean') throw new TypeError('outputs.lscTuya.enabled must be a boolean')
+  if (typeof lsc.host !== 'string') throw new TypeError('outputs.lscTuya.host must be a string')
+  if (typeof lsc.port !== 'number') throw new TypeError('outputs.lscTuya.port must be a number')
+  return {
+    enabled: lsc.enabled,
+    host: lsc.host,
+    port: lsc.port,
+    ...(lsc.deviceId !== undefined ? { deviceId: lsc.deviceId } : {}),
+    ...(lsc.localKey !== undefined && lsc.localKey.length > 0 ? { localKey: lsc.localKey } : {}),
+    ...(lsc.segments !== undefined ? { segments: lsc.segments } : {}),
+    ...(lsc.clockwise !== undefined ? { clockwise: lsc.clockwise } : {}),
+    ...(lsc.startOffset !== undefined ? { startOffset: lsc.startOffset } : {}),
+    ...(lsc.brightness !== undefined ? { brightness: lsc.brightness } : {}),
+    ...(lsc.saturation !== undefined ? { saturation: lsc.saturation } : {}),
+    ...(lsc.smoothingMs !== undefined ? { smoothingMs: lsc.smoothingMs } : {}),
+    ...(lsc.maxFps !== undefined ? { maxFps: lsc.maxFps } : {}),
+    ...(lsc.changeThreshold !== undefined ? { changeThreshold: lsc.changeThreshold } : {}),
+    ...(lsc.autoActivate !== undefined ? { autoActivate: lsc.autoActivate } : {}),
+  }
+}
+
 export function buildSetOutputsRequest(outputs: ServiceOutputs, options: CommandRequestOptions = {}): MessagePortDataItem[] {
-  const { esp32, hyperhdr } = outputs ?? ({} as Partial<ServiceOutputs>)
+  const { esp32, hyperhdr, lscTuya } = outputs ?? ({} as Partial<ServiceOutputs>)
   if (typeof esp32?.enabled !== 'boolean') throw new TypeError('outputs.esp32.enabled must be a boolean')
   if (typeof hyperhdr?.enabled !== 'boolean') throw new TypeError('outputs.hyperhdr.enabled must be a boolean')
   if (typeof hyperhdr.host !== 'string') throw new TypeError('outputs.hyperhdr.host must be a string')
@@ -94,6 +87,7 @@ export function buildSetOutputsRequest(outputs: ServiceOutputs, options: Command
       ...(hyperhdr.priority !== undefined ? { priority: hyperhdr.priority } : {}),
       ...(hyperhdr.fullFrame !== undefined ? { fullFrame: hyperhdr.fullFrame } : {}),
     },
+    ...(lscTuya !== undefined ? { lscTuya: sanitizeLscTuya(lscTuya) } : {}),
   }
   return [
     { key: mp.requestKey, value: 'command' },
@@ -103,14 +97,8 @@ export function buildSetOutputsRequest(outputs: ServiceOutputs, options: Command
   ]
 }
 
-/** Range of ServiceCaptureSettings.delayMs (capture.schema.json). */
 export const CAPTURE_DELAY_MS = { min: 20, max: 100 } as const
 
-/**
- * {request: "command", command: "set-capture", capture: "<JSON>", id?} — sets the capture delay,
- * live, and saves it on the TV; `delayMs: null` goes back to this TV's default. Throws TypeError
- * for a delay that is not null or an integer in CAPTURE_DELAY_MS.
- */
 export function buildSetCaptureRequest(capture: ServiceCaptureSettings, options: CommandRequestOptions = {}): MessagePortDataItem[] {
   const delayMs = capture?.delayMs
   if (delayMs !== null && !(Number.isInteger(delayMs) && delayMs >= CAPTURE_DELAY_MS.min && delayMs <= CAPTURE_DELAY_MS.max)) {
@@ -133,10 +121,6 @@ function idItem(id: string | undefined): MessagePortDataItem[] {
   return [{ key: mp.idKey, value: id }]
 }
 
-/**
- * Reads a message received on the UI port. Returns null for a message that is neither a
- * `status` nor a `result` reply; throws ServiceReplyError for a malformed one.
- */
 export function parseServiceReply(data: readonly MessagePortDataItem[]): ServiceReply | null {
   const status = data.find((item) => item.key === mp.statusKey)
   const result = data.find((item) => item.key === mp.resultKey)
@@ -150,12 +134,10 @@ export function parseServiceReply(data: readonly MessagePortDataItem[]): Service
   return null
 }
 
-/** Parses and checks the ServiceStatus JSON (structure and enums, not every optional field). */
 export function parseServiceStatus(json: string): ServiceStatus {
   return tagged('status', () => checkServiceStatus(parseObject(json, 'status')))
 }
 
-/** Parses and checks the ServiceCommandResult JSON. */
 export function parseCommandResult(json: string): ServiceCommandResult {
   return tagged('result', () => checkCommandResult(parseObject(json, 'result')))
 }
@@ -174,7 +156,6 @@ function checkServiceStatus(s: Json): ServiceStatus {
   expect(typeof c.frames === 'number', 'status.capture.frames')
   expect(c.rgb === undefined || (typeof c.rgb === 'string' && typeof c.h === 'number' && typeof c.v === 'number'), 'status.capture.rgb')
 
-  // Missing from services older than 1.4.0 (a launcher can meet one still running after an update).
   if (s.captureSettings !== undefined) {
     const cs = object(s.captureSettings, 'status.captureSettings')
     expect(typeof cs.delayMs === 'number' && typeof cs.defaultDelayMs === 'number', 'status.captureSettings delays')
@@ -210,7 +191,6 @@ function checkCommandResult(r: Json): ServiceCommandResult {
   return r as unknown as ServiceCommandResult
 }
 
-/** Runs `read`, marking a ServiceReplyError it throws as one about a `reply` reply. */
 function tagged<T>(reply: ServiceReply['kind'], read: () => T): T {
   try {
     return read()

@@ -27,6 +27,7 @@ namespace Service
             LazyLoadTests();   // first: before anything else touches Google.FlatBuffers
             EdgeImageTests();
             ProtocolTests();
+            LscWireTests();
             ConfigTests();
             CommandConfigTests();
             SavedConfigTests();
@@ -43,6 +44,45 @@ namespace Service
 
             Console.WriteLine(_failures == 0 ? "ALL TESTS PASSED" : $"{_failures} FAILURE(S)");
             return _failures == 0 ? 0 : 1;
+        }
+
+        private static void LscWireTests()
+        {
+            // Fixed, synthetic cryptographic vectors: no user credentials.
+            var key = Convert.FromHexString("000102030405060708090a0b0c0d0e0f");
+            var client = Convert.FromHexString("101112131415161718191a1b1c1d1e1f");
+            var device = Convert.FromHexString("303132333435363738393a3b3c3d3e3f");
+            Check(Convert.ToHexString(Tuya35Crypto.DeriveSessionKeyV35(key, client, device)).ToLowerInvariant()
+                == "e40e238f2f6f96cf37fd7dd5e707cb1e", "LSC Tuya 3.5 session vector");
+            var iv = Convert.FromHexString("000102030405060708090a0b");
+            var wire = Tuya35Protocol.EncodeFrameV35(key, 9, 13, Encoding.UTF8.GetBytes("hello"), iv);
+            Check(Convert.ToHexString(wire).ToLowerInvariant()
+                == "000066990000000000090000000d00000021000102030405060708090a0bfb09cba209ebb8267ab9dfa4529a478ce7c513bf2300009966", "LSC independent GCM wire vector");
+            Check(Convert.ToHexString(Tuya35Protocol.BuildSegmentPayloadBytes(1, 120, 1000, 500)).ToLowerInvariant()
+                == "0001001401007803e801f48101", "LSC DPS61 binary vector");
+            var reply1 = Tuya35Protocol.EncodeFrameV35(key, 1, 13, new byte[] {0,0,0,0,123,125});
+            var reply2 = Tuya35Protocol.EncodeFrameV35(key, 2, 13, new byte[] {0,0,0,1});
+            var buf = new byte[8192];
+            Buffer.BlockCopy(reply1, 0, buf, 0, reply1.Length);
+            Buffer.BlockCopy(reply2, 0, buf, reply1.Length, reply2.Length);
+            int len = reply1.Length + reply2.Length;
+            Check(Tuya35Protocol.TryDecodeFrameV35(buf, ref len, key, out var p1, out int e1, out _)
+                && e1 == 0 && p1.Sequence == 1 && p1.ReturnCode == 0 && Encoding.UTF8.GetString(p1.Plaintext) == "{}", "LSC concatenated TCP first reply");
+            Check(Tuya35Protocol.TryDecodeFrameV35(buf, ref len, key, out var p2, out int e2, out _)
+                && e2 == 0 && p2.Sequence == 2 && p2.ReturnCode == 1 && len == 0, "LSC concatenated TCP second reply with nonzero return code");
+            Buffer.BlockCopy(reply1, 0, buf, 0, reply1.Length);
+            len = 17;
+            Check(!Tuya35Protocol.TryDecodeFrameV35(buf, ref len, key, out _, out _, out _), "LSC partial TCP frame");
+            len = reply1.Length;
+            buf[len - 5] ^= 1;
+            Check(Tuya35Protocol.TryDecodeFrameV35(buf, ref len, key, out _, out int err, out _)
+                && err == 914, "LSC tampered GCM tag rejected");
+            Check(Tuya35Crypto.ParseLocalKey(" 12345678901234 ").Length == 16, "LSC exact key bytes preserved");
+            var cfg = OutputConfig.Parse(@"{""lscTuya"":{""enabled"":true,""host"":""192.0.2.1"",""deviceId"":""synthetic"",""localKey"":"" 12345678901234 ""}}");
+            Check(cfg.LscTuya.Enabled, "LSC configuration accepts exact synthetic key");
+            var status = JsonDocument.Parse(StatusJson.Build(cfg.WriteJson)).RootElement.GetProperty("lscTuya");
+            Check(!status.TryGetProperty("localKey", out _) && status.GetProperty("hasLocalKey").GetBoolean(), "LSC status never exposes key");
+
         }
 
         private static void Check(bool ok, string what)
@@ -551,6 +591,8 @@ namespace Service
             public OutputConfig Outputs { get; set; } = OutputConfig.Parse("{}");
             public OutputConfig LastSet;
             private void Call(string name) { if (Throw != null) throw Throw; Calls.Add(name); }
+            public void TestLscConnection() => Call("lsc-test-connection");
+            public void TestLscColors() => Call("lsc-test-colors");
             public void Pause() => Call("pause");
             public void Resume() => Call("resume");
             public void Rediscover() => Call("rediscover");
@@ -567,7 +609,7 @@ namespace Service
 
         private static void CommandTests()
         {
-            foreach (var name in new[] { "pause", "resume", "rediscover" })
+            foreach (var name in new[] { "pause", "resume", "rediscover", "lsc-test-connection", "lsc-test-colors" })
             {
                 var t = new FakeTarget();
                 var (ok, error) = Result(ServiceCommands.Execute(name, null, t));

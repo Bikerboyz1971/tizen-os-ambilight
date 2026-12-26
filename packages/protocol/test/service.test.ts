@@ -37,6 +37,27 @@ describe('requests', () => {
     ])
   })
 
+  it('builds both LSC test commands', () => {
+    for (const command of ['lsc-test-connection', 'lsc-test-colors'] as const) {
+      assert.deepEqual(buildCommandRequest(command), [
+        { key: 'request', value: 'command' },
+        { key: 'command', value: command },
+      ])
+    }
+  })
+
+  it('preserves the exact LSC key for the local command and omits the status flag', () => {
+    const key = ' 12345678901234 '
+    const data = buildSetOutputsRequest({
+      esp32: { enabled: false },
+      hyperhdr: { enabled: false, host: '', port: 19400 },
+      lscTuya: { enabled: true, host: '192.0.2.1', port: 6668, localKey: key, hasLocalKey: true },
+    })
+    const payload = JSON.parse(data.find(item => item.key === 'outputs')!.value)
+    assert.equal(payload.lscTuya.localKey, key)
+    assert.equal('hasLocalKey' in payload.lscTuya, false)
+  })
+
   it('rejects unknown commands from untyped callers', () => {
     assert.throws(() => buildCommandRequest('reboot' as ServiceCommand), TypeError)
     assert.throws(() => buildCommandRequest('set-outputs' as ServiceCommand), TypeError)

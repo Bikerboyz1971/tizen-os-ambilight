@@ -711,10 +711,10 @@ export type ServiceCommandRequest = ServiceSimpleCommandRequest | ServiceSetOutp
  * Commands without arguments. `pause`: stop capture (state `paused`) until `resume`. `resume`:
  * restart capture after `pause`. `rediscover`: probe for controllers now.
  */
-export type ServiceCommand = 'pause' | 'resume' | 'rediscover'
+export type ServiceCommand = 'pause' | 'resume' | 'rediscover' | 'lsc-test-connection' | 'lsc-test-colors'
 
 /** Every ServiceCommand, in schema order. */
-export const ServiceCommandValues = ['pause', 'resume', 'rediscover'] as const
+export const ServiceCommandValues = ['pause', 'resume', 'rediscover', 'lsc-test-connection', 'lsc-test-colors'] as const
 
 /** A command without arguments. */
 export interface ServiceSimpleCommandRequest {
@@ -801,6 +801,8 @@ export interface ServiceOutputs {
   esp32: Esp32OutputSettings
   /** TCP output to a HyperHDR server's FlatBuffers input. */
   hyperhdr: HyperHdrOutputSettings
+  /** Direct LAN TCP output to an LSC Smart Connect / Tuya v3.5 LED controller. */
+  lscTuya?: LscTuyaOutputSettings
 }
 
 /**
@@ -849,6 +851,74 @@ export interface HyperHdrOutputSettings {
    * @default false
    */
   fullFrame?: boolean
+}
+
+/** Direct LAN TCP output to an LSC Smart Connect / Tuya v3.5 LED controller. */
+export interface LscTuyaOutputSettings {
+  enabled: boolean
+  host: string
+  /**
+   * @minimum 1
+   * @maximum 65535
+   * @default 6668
+   */
+  port: number
+  deviceId?: string
+  /**
+   * @writeOnly
+   */
+  localKey?: string
+  hasLocalKey?: boolean
+  /**
+   * @minimum 1
+   * @maximum 20
+   * @default 20
+   */
+  segments?: number
+  /**
+   * @default true
+   */
+  clockwise?: boolean
+  /**
+   * @minimum 0
+   * @maximum 19
+   * @default 0
+   */
+  startOffset?: number
+  /**
+   * @minimum 0
+   * @maximum 1
+   * @default 0.8
+   */
+  brightness?: number
+  /**
+   * @minimum 0
+   * @maximum 2
+   * @default 1
+   */
+  saturation?: number
+  /**
+   * @minimum 0
+   * @maximum 1000
+   * @default 180
+   */
+  smoothingMs?: number
+  /**
+   * @minimum 1
+   * @maximum 25
+   * @default 2
+   */
+  maxFps?: number
+  /**
+   * @minimum 0
+   * @maximum 128
+   * @default 10
+   */
+  changeThreshold?: number
+  /**
+   * @default true
+   */
+  autoActivate?: boolean
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -914,6 +984,7 @@ export interface ServiceStatus {
    * disabled), or saved output or capture settings that could not be used (their defaults apply).
    */
   configWarnings: string[]
+  lscTuya?: LscTuyaOutputStatus
 }
 
 /**
@@ -943,6 +1014,8 @@ export interface OutputsStatus {
   esp32: Esp32OutputSettings
   /** HyperHdrOutputSettings with every value filled in. */
   hyperhdr: HyperHdrOutputSettingsInEffect
+  /** Direct LAN TCP output to an LSC Smart Connect / Tuya v3.5 LED controller. */
+  lscTuya?: LscTuyaOutputSettings
 }
 
 /** HyperHdrOutputSettings with every value filled in. */
@@ -1330,3 +1403,45 @@ export const HyperHdrEdgesWhyValues = ['disconnected', 'noPicture', 'dark', 'sta
 
 /** TCP output to HyperHDR. */
 export type HyperHdrOutputStatus = OutputDisabled | HyperHdrOutputEnabled
+
+export interface LscTuyaOutputEnabled {
+  enabled: true
+  endpoint: string
+  connected: boolean
+  sessionReady: boolean
+  /**
+   * @minimum 1
+   */
+  segments: number
+  /**
+   * @minimum 0
+   */
+  framesSent: number
+  /**
+   * @minimum 0
+   */
+  commandsSent: number
+  /**
+   * @minimum 0
+   */
+  framesDropped: number
+  /**
+   * @minimum 0
+   */
+  sendErrors: number
+  /**
+   * @minimum 0
+   */
+  err904: number
+  /**
+   * @minimum 0
+   */
+  err905: number
+  /**
+   * @minimum 0
+   */
+  err914: number
+  lastError: string | null
+}
+
+export type LscTuyaOutputStatus = OutputDisabled | LscTuyaOutputEnabled
