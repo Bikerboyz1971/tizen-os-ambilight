@@ -363,7 +363,7 @@ export function Outputs(p: ScreenProps) {
                 hint={hasSavedKey ? 'Cle deja enregistree · laisser vide pour la garder' : '16 caracteres exacts requis'}
                 value={lscDraft.localKey} focused={f('lf-localKey')} editing={editingLsc?.id === 'localKey'}
                 onInput={(v) => updateLscField('localKey', v)} onEnd={endEditLsc} />
-              <Field id="lf-maxFps" label="Frequence max (FPS)" numeric hint="Cadence cible ; TEST 4 commandes/s maximum"
+              <Field id="lf-maxFps" label="Frequence max (FPS)" numeric hint="2 = 4 cmd/s ; 4 = 8 cmd/s max, adaptation auto"
                 value={lscDraft.maxFps} focused={f('lf-maxFps')} editing={editingLsc?.id === 'maxFps'}
                 onInput={(v) => updateLscField('maxFps', v)} onEnd={endEditLsc} />
             </div>

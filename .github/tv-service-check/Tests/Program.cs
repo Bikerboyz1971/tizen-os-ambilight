@@ -60,6 +60,24 @@ namespace Service
                 == "000066990000000000090000000d00000021000102030405060708090a0bfb09cba209ebb8267ab9dfa4529a478ce7c513bf2300009966", "LSC independent GCM wire vector");
             Check(Convert.ToHexString(Tuya35Protocol.BuildSegmentPayloadBytes(1, 120, 1000, 500)).ToLowerInvariant()
                 == "0001001401007803e801f48101", "LSC DPS61 binary vector");
+            Check(Convert.ToHexString(Tuya35Protocol.BuildGroupedSegmentPayloadBytes(new[] {1,5,10}, 120, 1000, 500)).ToLowerInvariant()
+                == "0001001401007803e801f48301050a", "LSC DPS61 grouped binary vector");
+            Check(Convert.ToHexString(Tuya35Protocol.BuildGroupedSegmentPayloadBytes(new[] {1}, 120, 1000, 500)).ToLowerInvariant()
+                == "0001001401007803e801f48101", "LSC grouped singleton wire compatibility");
+            var all = new int[20];
+            for (int i = 0; i < all.Length; i++) all[i] = i + 1;
+            var allPayload = Tuya35Protocol.BuildGroupedSegmentPayloadBytes(all, 0, 1000, 500);
+            Check(allPayload.Length == 32 && allPayload[11] == 148 && allPayload[31] == 20, "LSC all 20 zones");
+            bool rejected = false;
+            try { Tuya35Protocol.BuildGroupedSegmentPayloadBytes(new[] {1,1}, 0, 0, 0); }
+            catch (ArgumentException) { rejected = true; }
+            Check(rejected, "LSC duplicate zone rejected");
+            var candidates = new List<(int zoneIndex, int delta, byte r, byte g, byte b, int age)>
+                { (0, 200, 200, 20, 10, 1), (1, 150, 203, 22, 10, 1), (2, 100, 10, 20, 200, 1) };
+            Check(LscTuyaOutput.SelectGroup(candidates, true, 9).Count == 2, "LSC groups similar but not distinct colors");
+            Check(LscTuyaOutput.SelectGroup(candidates, false, 9).Count == 1, "LSC single-zone fallback");
+            candidates[2] = (2, 100, 10, 20, 200, 8);
+            Check(LscTuyaOutput.SelectGroup(candidates, true, 9)[0].zoneIndex == 2, "LSC avoids zone starvation");
             var reply1 = Tuya35Protocol.EncodeFrameV35(key, 1, 13, new byte[] {0,0,0,0,123,125});
             var reply2 = Tuya35Protocol.EncodeFrameV35(key, 2, 13, new byte[] {0,0,0,1});
             var buf = new byte[8192];

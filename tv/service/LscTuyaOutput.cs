@@ -13,8 +13,7 @@ namespace Service
     // - Thread dedie avec boite aux lettres 1-slot (aucun blocage de Capture.cs, abandon des trames obsoletes)
     // - Connexion TCP persistante, handshake 3 passes (0x03 -> 0x04 -> 0x05) et Heartbeat (0x09)
     // - Lissage temporel RGB exponentiel + coupures de scene rapides
-    // - Envoi DPS 61 unitaire (13 octets Base64 valides sur firmware LSC 1.0.1) trie par delta maximal
-    //   dans la limite d'un budget de commandes par cycle pour eviter toute saturation du boitier
+    // - Envoi DPS 61 par groupes de couleurs proches, avec fallback unitaire et cadence adaptative.
     // - Comptage et gestion adaptative des erreurs 904, 905 et 914 (avec anti-verrouillage sur 914)
     sealed class LscTuyaOutput : IDisposable
     {
@@ -24,7 +23,7 @@ namespace Service
         private const int HeartbeatIntervalMs = 9000;
         private const int MaxBackoffMs = 15000;
         private const int KeyLockoutMs = 60000; // pause de securite apres 3 erreurs 914 consecutives
-        private const int MaxCommandsPerCycle = 3; // budget anti-saturation TCP du controleur LSC
+        private const int SafeIntervalMs = 250; // maximum 4 commandes/s en mode de secours
 
         private readonly LscTuyaSettings _settings;
         private readonly Action<string, string> _log;
@@ -60,6 +59,15 @@ namespace Service
         private int _backoffMs = 1000;
         private int _consecutive914;
         private int _dynamicMinIntervalMs;
+        private bool _allowGroups = true;
+        private bool _groupSent;
+        private int _stableCommands;
+        private int[] _waitingCycles;
+        // The old maxFps was a cycle budget (up to 3 commands/cycle).
+        // Keep its saved values; 2 ~= 4 commands/s, 4 ~= 8 commands/s.
+        private int TargetIntervalMs => Math.Max(_allowGroups ? 125 : SafeIntervalMs,
+            1000 / (2 * Math.Clamp(_settings.MaxFps, 1, 25)));
+        private int StartIntervalMs => Math.Max(SafeIntervalMs, TargetIntervalMs);
 
         private long _framesSent;
         private long _commandsSent;
@@ -73,7 +81,7 @@ namespace Service
         {
             _settings = settings;
             _log = log;
-            _dynamicMinIntervalMs = Math.Max(500, 1000 / Math.Max(1, settings.MaxFps));
+            _dynamicMinIntervalMs = StartIntervalMs;
         }
 
         public LscTuyaSettings Settings => _settings;
@@ -169,7 +177,7 @@ namespace Service
                         continue;
                     }
 
-                    WaitHandle.WaitAny(waits, 40);
+                    WaitHandle.WaitAny(waits, 25);
                     if (token.IsCancellationRequested) break;
 
                     DrainIncoming(_socket, _sessionKey);
@@ -195,15 +203,10 @@ namespace Service
                     }
 
                     if (!_settings.AutoActivate) continue;
+                    long elapsed = now - lastCycleAt;
+                    if (lastCycleAt > 0 && elapsed < _dynamicMinIntervalMs) continue;
                     var frame = Interlocked.Exchange(ref _pendingFrame, null);
                     if (frame == null) continue;
-
-                    long elapsed = now - lastCycleAt;
-                    if (lastCycleAt > 0 && elapsed < _dynamicMinIntervalMs)
-                    {
-                        Interlocked.Increment(ref _framesDropped);
-                        continue;
-                    }
 
                     EnsurePower();
                     ProcessAndSendFrame(frame, lastCycleAt == 0 ? 140 : (int)Math.Min(elapsed, 1000));
@@ -306,8 +309,11 @@ namespace Service
             _sessionReady = true;
             _backoffMs = 1000;
             Volatile.Write(ref _consecutive914, 0);
-            _dynamicMinIntervalMs = Math.Max(500, 1000 / Math.Max(1, _settings.MaxFps));
+            _dynamicMinIntervalMs = StartIntervalMs;
+            _stableCommands = 0;
+            _groupSent = false;
             _lastSentRgb = null;
+            _smoothRgb = null;
             _lastError = null;
 
             _log("LscTuyaConnected", Invariant($"segments={_settings.Segments} maxFps={_settings.MaxFps}"));
@@ -344,6 +350,7 @@ namespace Service
             {
                 _smoothRgb = new double[targetRgb.Length];
                 for (int i = 0; i < targetRgb.Length; i++) _smoothRgb[i] = targetRgb[i];
+                _lastAvgLuma = ComputeAverageLuma(targetRgb);
             }
             else
             {
@@ -361,10 +368,11 @@ namespace Service
             {
                 _lastSentRgb = new byte[zones * 3];
                 _lastSentValid = new bool[zones];
+                _waitingCycles = new int[zones];
             }
 
             // Selectionne les zones ayant franchi le seuil de variation, triees par priorite visuelle
-            var candidates = new List<(int zoneIndex, int delta, byte r, byte g, byte b)>(zones);
+            var candidates = new List<(int zoneIndex, int delta, byte r, byte g, byte b, int age)>(zones);
             for (int i = 0; i < zones; i++)
             {
                 int idx = (_roundRobinCursor + i) % zones;
@@ -378,7 +386,11 @@ namespace Service
                 int maxDelta = Math.Max(dr, Math.Max(dg, db));
 
                 if (!_lastSentValid[idx] || maxDelta >= Math.Max(1, _settings.ChangeThreshold))
-                    candidates.Add((idx, _lastSentValid[idx] ? maxDelta : 256, r, g, b));
+                {
+                    _waitingCycles[idx] = Math.Min(10000, _waitingCycles[idx] + 1);
+                    candidates.Add((idx, _lastSentValid[idx] ? maxDelta : 256, r, g, b, _waitingCycles[idx]));
+                }
+                else _waitingCycles[idx] = 0;
             }
 
             if (candidates.Count == 0)
@@ -387,23 +399,55 @@ namespace Service
                 return;
             }
 
-            candidates.Sort((a, b) => b.delta.CompareTo(a.delta));
-            int toSend = Math.Min(MaxCommandsPerCycle, candidates.Count);
-            long nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-
-            for (int i = 0; i < toSend; i++)
+            // One fresh batch per cycle; never spend several blocking sends on an old frame.
+            // Age protects small changes from starvation during busy scenes.
+            var group = SelectGroup(candidates, _allowGroups, Math.Clamp(_settings.ChangeThreshold - 1, 0, 12));
+            var item = group[0];
+            var indices = new List<int>(group.Count);
+            foreach (var member in group) indices.Add(member.zoneIndex + 1);
+            if (group.Count > 1) _groupSent = true;
+            SendZoneDps61(indices, item.r, item.g, item.b, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            foreach (var member in group)
             {
-                var item = candidates[i];
-                SendSingleZoneDps61(item.zoneIndex + 1, item.r, item.g, item.b, nowUnix);
-                _lastSentRgb[item.zoneIndex * 3] = item.r;
-                _lastSentRgb[item.zoneIndex * 3 + 1] = item.g;
-                _lastSentRgb[item.zoneIndex * 3 + 2] = item.b;
-                _lastSentValid[item.zoneIndex] = true;
+                // Cache what we actually transmitted, not the member's approximated target.
+                _lastSentRgb[member.zoneIndex * 3] = item.r;
+                _lastSentRgb[member.zoneIndex * 3 + 1] = item.g;
+                _lastSentRgb[member.zoneIndex * 3 + 2] = item.b;
+                _lastSentValid[member.zoneIndex] = true;
+                _waitingCycles[member.zoneIndex] = 0;
             }
-
-            _roundRobinCursor = (_roundRobinCursor + toSend) % zones;
+            _roundRobinCursor = (item.zoneIndex + 1) % zones;
             Interlocked.Increment(ref _framesSent);
             DrainIncoming(_socket, _sessionKey);
+            if (++_stableCommands >= 16)
+            {
+                _stableCommands = 0;
+                _dynamicMinIntervalMs = Math.Max(TargetIntervalMs, _dynamicMinIntervalMs - 25);
+            }
+        }
+
+        internal static List<(int zoneIndex, int delta, byte r, byte g, byte b, int age)> SelectGroup(
+            List<(int zoneIndex, int delta, byte r, byte g, byte b, int age)> candidates, bool allowGroups, int tolerance)
+        {
+            // Stable tie ordering follows the caller's round-robin traversal.
+            int best = 0;
+            for (int i = 1; i < candidates.Count; i++)
+            {
+                var a = candidates[i]; var b = candidates[best];
+                if ((a.age >= 8 || b.age >= 8) && a.age != b.age ? a.age > b.age : a.delta > b.delta)
+                    best = i;
+            }
+            var seed = candidates[best];
+            var group = new List<(int zoneIndex, int delta, byte r, byte g, byte b, int age)> { seed };
+            if (allowGroups)
+                for (int i = 0; i < candidates.Count; i++)
+                {
+                    if (i == best) continue;
+                    var c = candidates[i];
+                    if (Math.Max(Math.Abs(c.r - seed.r), Math.Max(Math.Abs(c.g - seed.g), Math.Abs(c.b - seed.b))) <= tolerance)
+                        group.Add(c);
+                }
+            return group;
         }
 
         private void SendCalibrationPattern()
@@ -422,21 +466,26 @@ namespace Service
                 string b64 = Tuya35Protocol.BuildSegmentBase64(physicalZone, sideHues[side], 1000, valPermille);
                 var dps = new Dictionary<string, object> { [Tuya35Protocol.DpsSegmented] = b64 };
                 byte[] plain = Tuya35Protocol.BuildControlNewPlaintext(dps, nowUnix);
+                long delay = SafeIntervalMs - (Environment.TickCount64 - _lastControlAt);
+                if (delay > 0) _cts.Token.WaitHandle.WaitOne((int)delay);
                 SendFrame(_sessionKey, Tuya35Protocol.CmdControlNew, plain);
                 Interlocked.Increment(ref _commandsSent);
+                long errorsBefore = Interlocked.Read(ref _sendErrors) + Volatile.Read(ref _err904);
                 DrainIncoming(_socket, _sessionKey);
+                if (Interlocked.Read(ref _sendErrors) + Volatile.Read(ref _err904) != errorsBefore)
+                    break;
             }
             _lastSentRgb = null;
             Interlocked.Increment(ref _framesSent);
         }
 
-        private void SendSingleZoneDps61(int zoneOneBased, byte r, byte g, byte b, long unixTs)
+        private void SendZoneDps61(IReadOnlyList<int> zones, byte r, byte g, byte b, long unixTs)
         {
             var (h, s, v) = Tuya35Protocol.RgbToHsvTuya(r, g, b);
             int sScaled = Math.Clamp((int)Math.Round(s * _settings.Saturation), 0, 1000);
             int vScaled = Math.Clamp((int)Math.Round(v * _settings.Brightness), 0, 1000);
 
-            string b64 = Tuya35Protocol.BuildSegmentBase64(zoneOneBased, h, sScaled, vScaled);
+            string b64 = Convert.ToBase64String(Tuya35Protocol.BuildGroupedSegmentPayloadBytes(zones, h, sScaled, vScaled));
             var dps = new Dictionary<string, object>
             {
                 [Tuya35Protocol.DpsSegmented] = b64
@@ -450,7 +499,7 @@ namespace Service
         {
             if (cmd == Tuya35Protocol.CmdControlNew)
             {
-                long delay = 250 - (Environment.TickCount64 - _lastControlAt);
+                long delay = _dynamicMinIntervalMs - (Environment.TickCount64 - _lastControlAt);
                 if (delay > 0) _cts.Token.WaitHandle.WaitOne((int)delay);
                 _cts.Token.ThrowIfCancellationRequested();
                 _lastControlAt = Environment.TickCount64;
@@ -527,7 +576,13 @@ namespace Service
 
         private void ThrottleOnProtocolError(int code, string detail)
         {
-            _dynamicMinIntervalMs = Math.Min(2000, _dynamicMinIntervalMs + 100);
+            if (_groupSent && _allowGroups)
+            {
+                _allowGroups = false;
+                _log("LscTuyaFallback", "DPS61 group disabled after protocol error; single-zone mode.");
+            }
+            _stableCommands = 0;
+            _dynamicMinIntervalMs = Math.Min(2000, Math.Max(500, _dynamicMinIntervalMs * 2));
             _lastSentRgb = null;
             _lastError = Invariant($"Erreur {code}: {detail ?? "charge utile refusee"} (cadence ajustee)");
             _log("LscTuyaThrottle", Invariant($"code={code} intervalMs={_dynamicMinIntervalMs}"));
@@ -572,6 +627,12 @@ namespace Service
 
         private void FailAndBackoff(int code, string reason)
         {
+            if (_groupSent && _allowGroups)
+            {
+                _allowGroups = false;
+                _log("LscTuyaFallback", "DPS61 group disabled after connection error; single-zone mode.");
+            }
+            _stableCommands = 0;
             CloseSocket();
             Interlocked.Increment(ref _sendErrors);
             _lastError = reason;
