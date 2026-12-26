@@ -363,11 +363,14 @@ namespace Service
                 DeviceId = "synthetic", LocalKey = "0123456789abcdef", Segments = 20, SmoothingMs = 0, MaxFps = mode, BlueTop = pattern == 2 ? 90 : 100 };
             using (var output = new LscTuyaOutput(settings, (_, _) => {}))
             {
+                // Actual capture sources reuse the same immutable object while edge colors stay unchanged.
+                // The old timestamp expires well before the test's live-resume phase.
+                var reused = SolidEdge(255,255,0);
                 output.TriggerTestColors(pattern); output.Start();
                 long end = Environment.TickCount64 + 15000;
                 while (!server.IsCompleted && Environment.TickCount64 < end)
-                { output.Offer(SolidEdge(255,255,0)); Thread.Sleep(25); }
-                Check(server.Status == TaskStatus.RanToCompletion, $"LSC mode {mode} resumes all 3 live colors after calibration, on fresh session");
+                { output.Offer(reused); Thread.Sleep(25); }
+                Check(server.Status == TaskStatus.RanToCompletion, $"LSC mode {mode} resumes all 3 live colors after calibration from reused capture object");
                 if (server.IsFaulted) Console.WriteLine(server.Exception?.GetBaseException().Message);
             }
             listener.Stop();

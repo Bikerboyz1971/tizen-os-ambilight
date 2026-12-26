@@ -205,10 +205,12 @@ namespace Service
             if (!_settings.AutoActivate)
                 return;
 
-            if (Environment.TickCount64 - frame.CreatedAtTicks > MaxLiveFrameAgeMs)
-            { Interlocked.Increment(ref _framesDropped); return; }
-            Interlocked.Exchange(ref _lastCaptureOfferAt, Environment.TickCount64);
-            // Single latest-frame slot, reject late/out-of-order captures.
+            // Capture and FrameArbiter intentionally reuse immutable EdgeFrame objects for
+            // unchanged RGB. CreatedAtTicks of that object is not the time of this observation.
+            // Stamp the new delivery, share its immutable RGB, and bound only the wait to send.
+            frame = new EdgeFrame(frame.H, frame.V, frame.Rgb);
+            Interlocked.Exchange(ref _lastCaptureOfferAt, frame.CreatedAtTicks);
+            // Single latest-frame slot, reject out-of-order deliveries.
             while (true)
             {
                 var previous = Volatile.Read(ref _pendingFrame);
