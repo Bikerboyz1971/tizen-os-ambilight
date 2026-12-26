@@ -643,6 +643,26 @@
           "type": "integer",
           "minimum": 0
         },
+        "controlIntervalMs": {
+          "type": "integer",
+          "minimum": 250,
+          "maximum": 2000
+        },
+        "sessions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "staleFrames": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "captureAgeMs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "autoActivate": {
+          "type": "boolean"
+        },
         "lastError": {
           "type": [
             "string",

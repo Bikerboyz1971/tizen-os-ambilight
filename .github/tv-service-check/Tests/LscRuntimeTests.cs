@@ -23,6 +23,7 @@ namespace Service
 
         private static void LscRuntimeTests()
         {
+            LscAdaptiveTests();
             // Distinct per-edge colors: yellow bottom must never become a U-zone.
             var rgb = new byte[42];
             var colors = new byte[][] { new byte[]{255,0,0}, new byte[]{0,255,0}, new byte[]{255,255,0}, new byte[]{0,0,255} };
@@ -194,6 +195,58 @@ namespace Service
             LscReconnectPreservesModeTest();
             LscHandoverTest();
             LscHeartbeatRecoveryTest();
+            LscStaleMailboxTest();
+        }
+
+        private static void LscAdaptiveTests()
+        {
+            var p = new LscTuyaOutput.AdaptivePacing(250);
+            p.SessionStarted(0);
+            p.ControlWritten(500, 101);
+            Check(p.IntervalMs == 250, "LSC adaptive tolerates one moderate slow socket write");
+            p.ControlWritten(1000, 101);
+            Check(p.IntervalMs == 500, "LSC adaptive slows after two slow local writes");
+            p.Pressure(1200);
+            p.Pressure(1300);
+            p.Pressure(1400);
+            Check(p.IntervalMs == 2000, "LSC adaptive pressure bounded at 2000ms");
+            p.SessionStarted(2000);
+            Check(p.IntervalMs == 2000, "LSC adaptive preserves cooldown after reconnect");
+            for (int i = 0; i < 16; i++) p.ControlWritten(2100 + i * 100, 1);
+            Check(p.IntervalMs == 2000, "LSC adaptive cannot recover before stable-time window");
+            p.ControlWritten(12000, 1);
+            Check(p.IntervalMs == 1900, "LSC adaptive additive recovery after time and writes");
+            p.Pressure(12001);
+            for (int i = 0; i < 15; i++) p.ControlWritten(22000 + i * 100, 0);
+            Check(p.IntervalMs == 2000, "LSC adaptive requires sixteen writes, not just idle time");
+            p.ControlWritten(24000, 0);
+            Check(p.IntervalMs == 1900, "LSC adaptive resumes after sufficient write samples");
+            var floor = new LscTuyaOutput.AdaptivePacing(500);
+            floor.SessionStarted(0);
+            for (int i = 1; i < 100; i++) floor.ControlWritten(i * 1000, 0);
+            Check(floor.IntervalMs == 500, "LSC adaptive preserves selected cadence floor");
+            var fast = new LscTuyaOutput.AdaptivePacing(250);
+            fast.SessionStarted(0);
+            fast.ControlWritten(100, 250);
+            Check(fast.IntervalMs == 500, "LSC adaptive immediate response to severe slow write");
+            Check(LscTuyaOutput.IsFresh(1000, 3000) && !LscTuyaOutput.IsFresh(1000, 3001)
+                && !LscTuyaOutput.IsFresh(1000, 999), "LSC stale mailbox boundary and monotonic clock");
+            var previous = new byte[] {255,0,0, 255,0,0, 255,0,0};
+            var next = new byte[] {0,0,255, 0,0,255, 0,0,255};
+            Check(LscTuyaOutput.IsChromaticCut(previous,next), "LSC chromatic cut with small luma shift");
+            next = new byte[] {0,0,255, 255,0,0, 255,0,0};
+            Check(!LscTuyaOutput.IsChromaticCut(previous,next) && !LscTuyaOutput.IsChromaticCut(null,next),
+                "LSC chromatic detector ignores local changes and first image");
+            using var output = new LscTuyaOutput(new LscTuyaSettings(), (_,_) => {});
+            using var before = JsonDocument.Parse(StatusJson.Build(output.WriteStatus));
+            Check(!before.RootElement.TryGetProperty("captureAgeMs", out _) &&
+                before.RootElement.GetProperty("sessions").GetInt64() == 0,
+                "LSC adaptive status distinguishes no capture and no session");
+            output.Offer(SolidEdge(255,0,0));
+            using var after = JsonDocument.Parse(StatusJson.Build(output.WriteStatus));
+            Check(after.RootElement.TryGetProperty("captureAgeMs", out _) &&
+                after.RootElement.GetProperty("controlIntervalMs").GetInt32() >= 250,
+                "LSC adaptive status reports capture separate from session");
         }
 
         private static void LscGroupedRuntimeTest()
@@ -396,7 +449,49 @@ namespace Service
             listener.Stop();
         }
 
-        private static byte[] LscMockHandshake(NetworkStream stream, byte[] key)
+        // A handshake lasting longer than the frame validity window must not
+        // replay red or power the strip. A subsequent fresh blue frame resumes.
+        private static void LscStaleMailboxTest()
+        {
+            var key = Encoding.ASCII.GetBytes("0123456789abcdef");
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            int stage = 0;
+            var server = Task.Run(() =>
+            {
+                using var c = listener.AcceptTcpClient();
+                c.ReceiveTimeout = 5000;
+                var stream = c.GetStream();
+                var session = LscMockHandshake(stream, key, 2200);
+                Thread.Sleep(500);
+                if (stream.DataAvailable) throw new IOException("stale frame caused a control command");
+                Volatile.Write(ref stage, 1);
+                if (LscMockReadZone(stream, session).hue != 240)
+                    throw new IOException("expected fresh blue after expired red");
+            });
+            var settings = new LscTuyaSettings { Enabled = true, Host = "127.0.0.1", Port = port,
+                DeviceId = "synthetic", LocalKey = "0123456789abcdef", Segments = 1, SmoothingMs = 0, MaxFps = 2 };
+            using (var output = new LscTuyaOutput(settings, (_,_) => {}))
+            {
+                output.Offer(SolidEdge(255,0,0));
+                output.Start();
+                long end = Environment.TickCount64 + 11000;
+                while (!server.IsCompleted && Environment.TickCount64 < end)
+                {
+                    if (Volatile.Read(ref stage) == 1) output.Offer(SolidEdge(0,0,255));
+                    Thread.Sleep(25);
+                }
+                using var status = JsonDocument.Parse(StatusJson.Build(output.WriteStatus));
+                Check(server.Status == TaskStatus.RanToCompletion &&
+                    status.RootElement.GetProperty("staleFrames").GetInt64() >= 1,
+                    "LSC loopback expires stale mailbox during negotiation; resumes with fresh blue");
+                if (server.IsFaulted) Console.WriteLine(server.Exception?.GetBaseException().Message);
+            }
+            listener.Stop();
+        }
+
+        private static byte[] LscMockHandshake(NetworkStream stream, byte[] key, int delayMs = 0)
         {
             var first = LscMockRead(stream, key);
             if (first.Command != Tuya35Protocol.CmdSessKeyNegStart || first.Plaintext.Length != 16)
@@ -406,6 +501,7 @@ namespace Service
             Buffer.BlockCopy(nonce, 0, body, 0, 16);
             Buffer.BlockCopy(Tuya35Crypto.HmacSha256(key, first.Plaintext), 0, body, 16, 32);
             var reply = Tuya35Protocol.EncodeFrameV35(key, first.Sequence, Tuya35Protocol.CmdSessKeyNegResp, body);
+            if (delayMs > 0) Thread.Sleep(delayMs);
             stream.Write(reply, 0, reply.Length);
             var finish = LscMockRead(stream, key);
             if (finish.Command != Tuya35Protocol.CmdSessKeyNegFinish ||

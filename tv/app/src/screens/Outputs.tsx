@@ -322,6 +322,9 @@ export function Outputs(p: ScreenProps) {
       : lscActive.connected
         ? `Negociation de session 3.5… (${lscActive.endpoint})`
         : `Hors ligne (${lscActive.endpoint})`;
+  const adaptiveDiag = lscActive?.controlIntervalMs != null
+    ? `Cadence : max ${(1000 / lscActive.controlIntervalMs).toFixed(1)} cmd/s · ${lscActive.sessions ?? 0} session(s) · Images : ${lscActive.autoActivate === false ? 'auto desactive' : lscActive.captureAgeMs == null ? 'en attente' : lscActive.captureAgeMs > 5000 ? 'sans nouvelle capture' : 'recues'} · Perimees : ${lscActive.staleFrames ?? 0}`
+    : null;
   const lscDiag = lscActive
     ? `Trames envoyees : ${lscActive.framesSent} · Commandes DPS 61 : ${lscActive.commandsSent} · Ignorees : ${lscActive.framesDropped} · Erreurs 904/905/914 : ${lscActive.err904} / ${lscActive.err905} / ${lscActive.err914}${lscActive.lastError ? ` · ${lscActive.lastError}` : ''}`
     : 'Saisissez IP, Device ID et Cle locale (stockee uniquement dans le repertoire prive de la TV).';
@@ -375,7 +378,7 @@ export function Outputs(p: ScreenProps) {
               <div class={`out-field${f('lf-maxFps') ? ' focused' : ''}`}>
                 <div class="out-field-text">
                   <span class="out-field-label">Mode de rendu</span>
-                  <span class="out-field-hint">OK : Precis, Equilibre, Rapide · 4 cmd/s max</span>
+                  <span class="out-field-hint">OK : Precis, Equilibre, Rapide · Cadence adaptive (4 cmd/s max)</span>
                 </div>
                 <Button focused={f('lf-maxFps')} tabIndex={-1}>{modeName}</Button>
               </div>
@@ -386,6 +389,7 @@ export function Outputs(p: ScreenProps) {
               <span class="out-conn-text">
                 <span class={`out-conn-title tone-${lscTone}`}>{lscStateTitle}</span>
                 <span class="out-card-sub">{lscDiag}</span>
+                {adaptiveDiag && <span class="out-card-sub">{adaptiveDiag}</span>}
               </span>
             </div>
 

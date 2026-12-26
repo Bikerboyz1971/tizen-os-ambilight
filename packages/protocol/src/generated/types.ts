@@ -1441,6 +1441,24 @@ export interface LscTuyaOutputEnabled {
    * @minimum 0
    */
   err914: number
+  /**
+   * @minimum 250
+   * @maximum 2000
+   */
+  controlIntervalMs?: number
+  /**
+   * @minimum 0
+   */
+  sessions?: number
+  /**
+   * @minimum 0
+   */
+  staleFrames?: number
+  /**
+   * @minimum 0
+   */
+  captureAgeMs?: number
+  autoActivate?: boolean
   lastError: string | null
 }
 

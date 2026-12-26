@@ -939,6 +939,13 @@ namespace Service
             esp32.Send(DistinctFrame());           // no hosts: nothing is sent
 
             // ---- status
+            using (var lsc = new LscTuyaOutput(new LscTuyaSettings { Host = "127.0.0.1", Enabled = true }, quiet))
+            {
+                lsc.Offer(DistinctFrame());
+                Write("status.lsc-adaptive.json", StatusJson.Build(w =>
+                    StatusJson.WriteService(w, "1.8.0", new CaptureStatus(), null, null, package,
+                        null, lsc.WriteStatus)));
+            }
             Write("status.waiting.json", ServiceText("1.2.0", new CaptureStatus(), esp32.WriteStatus, null, package));
             Write("status.version-null.json", ServiceText(null, new CaptureStatus(), esp32.WriteStatus, null, package));
             foreach (var (name, settings) in new[] {

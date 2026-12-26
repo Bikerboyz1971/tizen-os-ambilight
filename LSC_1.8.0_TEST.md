@@ -1,0 +1,10 @@
+# Ambilight LSC 1.8.0 Adaptive — TEST exclusivement
+Base : 1.7.10 TEST (issue de 1.6.3, seule version validée sur la TV).
+- Cadence adaptative sur les écritures TCP et les erreurs observables : 250 à 2000 ms entre commandes, jamais au-delà de 4 cmd/s. Deux écritures locales >=100 ms ou une >=250 ms ralentissent ; refus protocolaire ou panne réseau aussi. La cadence réduite survit à la reconnexion. Reprise graduelle par 100 ms après au moins 16 écritures rapides et 10 s de stabilité, jusqu'au plafond du mode choisi. Une écriture locale réussie n'est pas un ACK du boîtier.
+- Une seule image en attente, datée de sa réception depuis la capture, remplacée par la plus récente ; élimination après 2 s. Après mise sous tension, attendre le prochain cycle plutôt que conserver une ancienne image.
+- Coupures chromatiques : forte variation RGB dans une majorité des zones, même si la luminance moyenne varie peu. Seuil, lissage et mappage existants sinon inchangés.
+- Diagnostic dans Outputs : plafond courant en commandes/s, sessions, captures reçues/en attente/sans nouvelle capture depuis 5 s, images périmées, erreurs historiques. L'absence de nouvelles images ne déclenche pas une reconnexion TCP.
+- Modes 20/6/3, réglages, Tuya 3.5, authentification, verrouillage 914, watchdog IPC 1.7.10 et capture PPI conservés. Pas de changement firmware, pas de nouveau schéma de configuration, pas de clé incluse.
+- Le test de couleurs garde son temps maximum de 6 s ; lorsque le débit est temporairement réduit, toutes les zones peuvent ne pas être parcourues. Attendre la stabilisation avant de calibrer.
+- Les 28 zones physiques ne deviennent pas 28 zones pilotées : le protocole actuel reste limité à 20, et les profils HDR/letterbox restent à valider séparément. Pas de promesse de FPS LED ou de latence mesurée.
+- Validation TV requise : préserver le retour à 1.6.3. Si la 1.7.10 n'a pas encore été testée, faire un test de référence avant de comparer 1.8.0. Tester capture statique, transitions de couleur, 20/6/3, coupure Wi-Fi et reprise, changement de mode, pause/reprise et 30-60 min de fonctionnement.

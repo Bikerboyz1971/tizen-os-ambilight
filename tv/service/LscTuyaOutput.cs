@@ -45,7 +45,18 @@ namespace Service
         private byte[] _rxBuf = new byte[8192];
         private int _rxLen;
 
-        private EdgeFrame _pendingFrame;
+        // Capture timestamp travels atomically with the one-slot mailbox.
+        private sealed class CapturedFrame
+        {
+            public readonly EdgeFrame Frame;
+            public readonly long At;
+            public CapturedFrame(EdgeFrame frame, long at) { Frame = frame; At = at; }
+        }
+        private CapturedFrame _pendingFrame;
+        private long _lastCaptureAt = -1;
+        private long _staleFrames;
+        private long _sessions;
+        private const int MaxFrameAgeMs = 2000;
         private int _pendingTestConn;
         private long _testColorsUntilTicks;
 
@@ -58,6 +69,7 @@ namespace Service
         private int _stopping;
         private int _roundRobinCursor;
         private byte _lastAvgLuma;
+        private byte[] _previousTargetRgb;
 
         private volatile bool _connected;
         private volatile bool _sessionReady;
@@ -65,8 +77,7 @@ namespace Service
         private long _nextConnectTicks;
         private int _backoffMs = 1000;
         private int _consecutive914;
-        private int _dynamicMinIntervalMs;
-        private int _stableCommands;
+        private readonly AdaptivePacing _pacing;
         private readonly int[][] _preciseGroups;
         private readonly int[][] _selectedGroups;
         private volatile bool _groupFallback;
@@ -91,7 +102,7 @@ namespace Service
         {
             _settings = settings;
             _log = log;
-            _dynamicMinIntervalMs = TargetIntervalMs;
+            _pacing = new AdaptivePacing(TargetIntervalMs);
             int zones = Math.Clamp(settings.Segments, 1, 20);
             _preciseGroups = BuildZoneGroups(zones, settings.Clockwise, settings.StartOffset, 0);
             // 5/6 are explicit mode selections in the pre-existing maxFps field.
@@ -116,7 +127,9 @@ namespace Service
             if (!_settings.AutoActivate)
                 return;
 
-            var overwritten = Interlocked.Exchange(ref _pendingFrame, frame);
+            long now = Environment.TickCount64;
+            Interlocked.Exchange(ref _lastCaptureAt, now);
+            var overwritten = Interlocked.Exchange(ref _pendingFrame, new CapturedFrame(frame, now));
             if (overwritten != null)
                 Interlocked.Increment(ref _framesDropped);
             Signal();
@@ -150,6 +163,12 @@ namespace Service
             w.WriteNumber("err904", Volatile.Read(ref _err904));
             w.WriteNumber("err905", Volatile.Read(ref _err905));
             w.WriteNumber("err914", Volatile.Read(ref _err914));
+            w.WriteNumber("controlIntervalMs", _pacing.IntervalMs);
+            w.WriteNumber("sessions", Interlocked.Read(ref _sessions));
+            w.WriteNumber("staleFrames", Interlocked.Read(ref _staleFrames));
+            long captureAt = Interlocked.Read(ref _lastCaptureAt);
+            if (captureAt >= 0) w.WriteNumber("captureAgeMs", Math.Max(0, Environment.TickCount64 - captureAt));
+            w.WriteBoolean("autoActivate", _settings.AutoActivate);
             w.WriteString("lastError", _groupFallback ? "Repli Precise (commande groupee refusee). " + (_lastError ?? "") : _lastError);
             w.WriteEndObject();
         }
@@ -254,12 +273,26 @@ namespace Service
 
                     if (!_settings.AutoActivate) continue;
                     long elapsed = now - lastCycleAt;
-                    if (now - _lastControlAt < _dynamicMinIntervalMs) continue;
-                    var frame = Interlocked.Exchange(ref _pendingFrame, null);
-                    if (frame == null) continue;
-
-                    EnsurePower();
-                    ProcessAndSendFrame(frame, lastCycleAt == 0 ? 140 : (int)Math.Min(elapsed, 1000));
+                    if (now - _lastControlAt < _pacing.IntervalMs) continue;
+                    var pending = Volatile.Read(ref _pendingFrame);
+                    if (pending == null) continue;
+                    if (!IsFresh(pending.At, now))
+                    {
+                        if (Interlocked.CompareExchange(ref _pendingFrame, null, pending) == pending)
+                            Interlocked.Increment(ref _staleFrames);
+                        continue;
+                    }
+                    // Power is paced too: keep the mailbox live for the next eligible
+                    // cycle instead of holding a frame while waiting to send.
+                    if (!_powered) { EnsurePower(); continue; }
+                    pending = Interlocked.Exchange(ref _pendingFrame, null);
+                    if (pending == null) continue;
+                    if (!IsFresh(pending.At, Environment.TickCount64))
+                    {
+                        Interlocked.Increment(ref _staleFrames);
+                        continue;
+                    }
+                    ProcessAndSendFrame(pending.Frame, lastCycleAt == 0 ? 140 : (int)Math.Min(elapsed, 1000));
                     lastCycleAt = Environment.TickCount64;
                 }
                 catch (SocketException sex)
@@ -362,13 +395,14 @@ namespace Service
             _cts.Token.ThrowIfCancellationRequested();
             _heartbeatOutstanding = false;
             _lastAuthenticatedRxAt = 0;
-            _dynamicMinIntervalMs = TargetIntervalMs;
+            _pacing.SessionStarted(Environment.TickCount64);
+            Interlocked.Increment(ref _sessions);
             _sessionReady = true;
             _sessionReadyAt = Environment.TickCount64;
             Volatile.Write(ref _consecutive914, 0);
-            _stableCommands = 0;
             _lastSentRgb = null;
             _smoothRgb = null;
+            _previousTargetRgb = null;
             _lastError = null;
 
             _log("LscTuyaConnected", Invariant($"segments={_settings.Segments} maxFps={_settings.MaxFps}"));
@@ -413,7 +447,8 @@ namespace Service
             else
             {
                 byte avgLuma = ComputeAverageLuma(targetRgb);
-                bool sceneCut = Math.Abs(avgLuma - _lastAvgLuma) > 51;
+                bool sceneCut = Math.Abs(avgLuma - _lastAvgLuma) > 51
+                    || IsChromaticCut(_previousTargetRgb, targetRgb);
                 _lastAvgLuma = avgLuma;
 
                 int tau = sceneCut ? Math.Min(40, _settings.SmoothingMs) : _settings.SmoothingMs;
@@ -422,6 +457,7 @@ namespace Service
                     _smoothRgb[i] += (targetRgb[i] - _smoothRgb[i]) * alpha;
             }
 
+            _previousTargetRgb = targetRgb;
             if (_lastSentRgb == null || _lastSentRgb.Length != zones * 3)
             {
                 _lastSentRgb = new byte[zones * 3];
@@ -473,14 +509,7 @@ namespace Service
             }
             _roundRobinCursor = (item.zoneIndex + 1) % zones;
             Interlocked.Increment(ref _framesSent);
-            int before = _err904;
             DrainIncoming(_socket, _sessionKey);
-            if (_sessionReady && _err904 == before && ++_stableCommands >= 16)
-            {
-                _stableCommands = 0;
-                _dynamicMinIntervalMs = Math.Max(TargetIntervalMs, _dynamicMinIntervalMs - 50);
-                _lastError = null;
-            }
         }
 
         internal static (int zoneIndex, int delta, byte r, byte g, byte b, int age) SelectZone(
@@ -555,7 +584,7 @@ namespace Service
             _groupFallback = true;
             _lastSentRgb = null;
             _smoothRgb = null;
-            _stableCommands = 0;
+            _previousTargetRgb = null;
             _log("LscTuyaFallback", "Grouped mode disabled after error; precise mode active.");
         }
 
@@ -563,7 +592,7 @@ namespace Service
         {
             if (cmd == Tuya35Protocol.CmdControlNew)
             {
-                long delay = _dynamicMinIntervalMs - (Environment.TickCount64 - _lastControlAt);
+                long delay = _pacing.IntervalMs - (Environment.TickCount64 - _lastControlAt);
                 if (delay > 0) _cts.Token.WaitHandle.WaitOne((int)delay);
                 _cts.Token.ThrowIfCancellationRequested();
             }
@@ -571,13 +600,24 @@ namespace Service
             uint seq = ++_seq;
             byte[] frame = Tuya35Protocol.EncodeFrameV35(key, seq, cmd, plaintext);
             int sent = 0;
+            long writeStarted = Environment.TickCount64;
             while (sent < frame.Length)
             {
                 int n = sock.Send(frame, sent, frame.Length - sent, SocketFlags.None);
                 if (n <= 0) throw new SocketException((int)SocketError.ConnectionReset);
                 sent += n;
             }
-            if (cmd == Tuya35Protocol.CmdControlNew) _lastControlAt = Environment.TickCount64;
+            if (cmd == Tuya35Protocol.CmdControlNew)
+            {
+                _lastControlAt = Environment.TickCount64;
+                int before = _pacing.IntervalMs;
+                _pacing.ControlWritten(_lastControlAt, _lastControlAt - writeStarted);
+                if (_pacing.IntervalMs != before)
+                {
+                    if (_pacing.IntervalMs < before) _lastError = null;
+                    _log("LscTuyaAdaptive", Invariant($"intervalMs={_pacing.IntervalMs} writeMs={_lastControlAt - writeStarted}"));
+                }
+            }
         }
 
         private Tuya35Protocol.DecodedPacket WaitHandshakePacket(Socket sock, byte[] key, int timeoutMs, out int errCode, out string errDetail)
@@ -660,11 +700,10 @@ namespace Service
         private void ThrottleOnProtocolError(int code, string detail, bool rejectGroup)
         {
             if (rejectGroup) DisableGroupedAfterError();
-            _dynamicMinIntervalMs = Math.Min(2000, Math.Max(500, _dynamicMinIntervalMs * 2));
-            _stableCommands = 0;
+            _pacing.Pressure(Environment.TickCount64);
             _lastSentRgb = null;
             _lastError = Invariant($"Erreur {code}: {detail ?? "charge utile refusee"} (cadence ajustee)");
-            _log("LscTuyaThrottle", Invariant($"code={code} intervalMs={_dynamicMinIntervalMs}"));
+            _log("LscTuyaThrottle", Invariant($"code={code} intervalMs={_pacing.IntervalMs}"));
         }
 
         // Position along a 16:9 U: bottom-left -> top-left -> top-right -> bottom-right.
@@ -739,6 +778,75 @@ namespace Service
             return mapped;
         }
 
+        internal static bool IsFresh(long capturedAt, long now) =>
+            capturedAt <= now && now - capturedAt <= MaxFrameAgeMs;
+
+        // Whole-scene chromatic cuts can have almost identical average luma.
+        // Require strong RGB variation in a majority of zones, not one local flash.
+        internal static bool IsChromaticCut(byte[] previous, byte[] current)
+        {
+            if (previous == null || current == null || previous.Length != current.Length || current.Length < 3)
+                return false;
+            int changed = 0;
+            int zones = current.Length / 3;
+            for (int i = 0; i < zones * 3; i += 3)
+            {
+                int delta = Math.Max(Math.Abs(current[i] - previous[i]),
+                    Math.Max(Math.Abs(current[i + 1] - previous[i + 1]), Math.Abs(current[i + 2] - previous[i + 2])));
+                if (delta >= 96) changed++;
+            }
+            return changed * 2 > zones;
+        }
+
+        // A successful local write is NOT an acknowledgement from the LEDs.
+        // Decisions are bounded by the previous 4 commands/s safety ceiling.
+        internal sealed class AdaptivePacing
+        {
+            private readonly int _target;
+            private int _interval;
+            private long _stableSince;
+            private int _writes;
+            private int _slowWrites;
+            public int IntervalMs => Volatile.Read(ref _interval);
+
+            public AdaptivePacing(int target)
+            {
+                _target = Math.Clamp(target, SafeControlIntervalMs, 2000);
+                _interval = _target;
+            }
+
+            public void SessionStarted(long now)
+            {
+                _stableSince = now;
+                _writes = 0;
+                _slowWrites = 0;
+            }
+
+            public void Pressure(long now)
+            {
+                Volatile.Write(ref _interval, Math.Min(2000, Math.Max(500, IntervalMs * 2)));
+                SessionStarted(now);
+            }
+
+            public void ControlWritten(long now, long writeMs)
+            {
+                if (writeMs >= 100)
+                {
+                    _writes = 0;
+                    _stableSince = now;
+                    if (++_slowWrites >= 2 || writeMs >= 250) Pressure(now);
+                    return;
+                }
+                _slowWrites = 0;
+                if (_writes < 16) _writes++;
+                if (_writes >= 16 && now - _stableSince >= 10000)
+                {
+                    Volatile.Write(ref _interval, Math.Max(_target, IntervalMs - 100));
+                    SessionStarted(now);
+                }
+            }
+        }
+
         private static byte ComputeAverageLuma(byte[] rgb)
         {
             int count = rgb.Length / 3;
@@ -753,14 +861,14 @@ namespace Service
         {
             // A transport failure does not invalidate the selected color mode.
             CloseSocket();
-            _stableCommands = 0;
-            _dynamicMinIntervalMs = TargetIntervalMs;
+            // Keep the learned slowdown across re-negotiation.
+            _pacing.Pressure(Environment.TickCount64);
             Interlocked.Increment(ref _sendErrors);
             _lastError = reason;
             int wait = _backoffMs;
             Interlocked.Exchange(ref _nextConnectTicks, Environment.TickCount64 + wait);
             _backoffMs = Math.Min(_backoffMs * 2, MaxBackoffMs);
-            _log("LscTuyaDisconnected", Invariant($"code={code} retryMs={wait}"));
+            _log("LscTuyaDisconnected", Invariant($"code={code} retryMs={wait} intervalMs={_pacing.IntervalMs}"));
         }
 
         private void CloseSocket()
