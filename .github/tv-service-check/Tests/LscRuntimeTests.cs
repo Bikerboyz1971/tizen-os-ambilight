@@ -42,6 +42,36 @@ namespace Service
             var candidates = new List<(int zoneIndex, int delta, byte r, byte g, byte b, int age)> { (0, 200, 0,0,0,1), (1, 100,0,0,0,8) };
             Check(LscTuyaOutput.SelectZone(candidates).zoneIndex == 1, "LSC older change cannot starve");
 
+            // Grouping geometry: partition every actual segment once, even reversed/offset.
+            foreach (int mode in new[] {3,6})
+            {
+                var groups = LscTuyaOutput.BuildZoneGroups(20, false, 3, mode);
+                var seen = new HashSet<int>(); int count = 0; bool unique = true;
+                foreach (var group in groups)
+                {
+                    if (group == null) continue;
+                    count++;
+                    foreach (int z in group) unique &= seen.Add(z);
+                }
+                Check(count == mode && unique && seen.Count == 20, $"LSC {mode} groups cover 20 zones exactly once");
+                var grouped = LscTuyaOutput.MapEdgesToZones(frame, 20, false, 3);
+                LscTuyaOutput.AverageGroupColors(grouped, groups);
+                bool same = true;
+                foreach (var group in groups)
+                    if (group != null)
+                        foreach (int z in group)
+                            for (int c = 0; c < 3; c++) same &= grouped[z*3+c] == grouped[group[0]*3+c];
+                Check(same, $"LSC {mode} groups have uniform color");
+            }
+            Check(Convert.ToHexString(Tuya35Protocol.BuildGroupedSegmentPayloadBytes(new[] {1,5,10},120,1000,500)).ToLowerInvariant()
+                == "0001001401007803e801f48301050a", "LSC grouped wire vector");
+            Check(Convert.ToHexString(Tuya35Protocol.BuildGroupedSegmentPayloadBytes(new[] {1},120,1000,500)).ToLowerInvariant()
+                == "0001001401007803e801f48101", "LSC singleton wire compatibility");
+            bool invalid = false;
+            try { Tuya35Protocol.BuildGroupedSegmentPayloadBytes(new[] {1,1}, 0,0,0); }
+            catch (ArgumentException) { invalid = true; }
+            Check(invalid, "LSC rejects duplicated group indices");
+
             // Actual loopback TCP session; no real IP or credentials. Verify the writer
             // progresses without ACK, resends on rejection, and recovers after FIN.
             var key = Encoding.ASCII.GetBytes("0123456789abcdef");
@@ -92,6 +122,47 @@ namespace Service
                 if (server.IsFaulted) Console.WriteLine(server.Exception?.GetBaseException().Message);
             }
             listener.Stop();
+            LscGroupedRuntimeTest();
+        }
+
+        private static void LscGroupedRuntimeTest()
+        {
+            var key = Encoding.ASCII.GetBytes("0123456789abcdef");
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            var server = Task.Run(() =>
+            {
+                using var client = listener.AcceptTcpClient();
+                client.ReceiveTimeout = 5000;
+                var stream = client.GetStream();
+                var session = LscMockHandshake(stream, key);
+                var first = LscMockReadDps(stream, session);
+                long firstAt = Environment.TickCount64;
+                if (first.bytes.Length <= 13 || first.bytes[11] != 128 + first.bytes.Length - 12)
+                    throw new IOException("expected a grouped command");
+                // No ACK: another group must arrive at the same bounded cadence.
+                var second = LscMockReadDps(stream, session);
+                if (second.bytes.Length <= 13 || Environment.TickCount64 - firstAt < 220)
+                    throw new IOException("group cadence or format invalid");
+                var reject = Tuya35Protocol.EncodeFrameV35(session, second.seq, Tuya35Protocol.CmdControlNew, new byte[]{0,0,0,1});
+                stream.Write(reject, 0, reject.Length);
+                var fallback = LscMockReadDps(stream, session);
+                if (fallback.bytes.Length != 13 || fallback.bytes[11] != 129)
+                    throw new IOException("expected immediate fallback to individual zone");
+            });
+            var settings = new LscTuyaSettings { Enabled = true, Host = "127.0.0.1", Port = port,
+                DeviceId = "synthetic", LocalKey = "0123456789abcdef", Segments = 20, SmoothingMs = 0, MaxFps = 5 };
+            using (var output = new LscTuyaOutput(settings, (_, _) => {}))
+            {
+                output.Start();
+                long end = Environment.TickCount64 + 12000;
+                while (!server.IsCompleted && Environment.TickCount64 < end)
+                { output.Offer(SolidEdge(255,0,0)); Thread.Sleep(25); }
+                Check(server.Status == TaskStatus.RanToCompletion, "LSC grouped loopback pacing / no ACK / explicit reject -> singleton");
+                if (server.IsFaulted) Console.WriteLine(server.Exception?.GetBaseException().Message);
+            }
+            listener.Stop();
         }
 
         private static byte[] LscMockHandshake(NetworkStream stream, byte[] key)
@@ -114,6 +185,15 @@ namespace Service
 
         private static (int hue, uint seq) LscMockReadZone(NetworkStream stream, byte[] session)
         {
+            var p = LscMockReadDps(stream, session);
+            var b = p.bytes;
+            if (b.Length != 13 || b[11] != 129 || b[12] != 1)
+                throw new IOException("not the validated single-zone format");
+            return (BinaryPrimitives.ReadUInt16BigEndian(b.AsSpan(5,2)), p.seq);
+        }
+
+        private static (byte[] bytes, uint seq) LscMockReadDps(NetworkStream stream, byte[] session)
+        {
             while (true)
             {
                 var p = LscMockRead(stream, session);
@@ -121,10 +201,7 @@ namespace Service
                 using var doc = JsonDocument.Parse(p.Plaintext.AsMemory(15));
                 var dps = doc.RootElement.GetProperty("data").GetProperty("dps");
                 if (!dps.TryGetProperty(Tuya35Protocol.DpsSegmented, out var zone)) continue;
-                var b = Convert.FromBase64String(zone.GetString());
-                if (b.Length != 13 || b[11] != 129 || b[12] != 1)
-                    throw new IOException("not the validated single-zone format");
-                return (BinaryPrimitives.ReadUInt16BigEndian(b.AsSpan(5,2)), p.Sequence);
+                return (Convert.FromBase64String(zone.GetString()), p.Sequence);
             }
         }
 

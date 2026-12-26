@@ -82,6 +82,27 @@ namespace Service
             return buf;
         }
 
+        // DPS61: one HSV for a list of distinct physical zones. Existing one-zone bytes
+        // are unchanged. Multi-zone variant is experimental on the target firmware.
+        public static byte[] BuildGroupedSegmentPayloadBytes(IReadOnlyList<int> zones, int hue, int sat, int val)
+        {
+            if (zones == null || zones.Count < 1 || zones.Count > 20)
+                throw new ArgumentOutOfRangeException(nameof(zones));
+            var first = BuildSegmentPayloadBytes(zones[0], hue, sat, val);
+            var result = new byte[12 + zones.Count];
+            Array.Copy(first, result, 12);
+            result[11] = (byte)(128 + zones.Count);
+            var seen = new HashSet<int>();
+            for (int i = 0; i < zones.Count; i++)
+            {
+                int zone = zones[i];
+                if (zone < 1 || zone > 20 || !seen.Add(zone))
+                    throw new ArgumentException("Invalid or duplicate zone.", nameof(zones));
+                result[12 + i] = (byte)zone;
+            }
+            return result;
+        }
+
         public static string BuildSegmentBase64(int zoneOneBased, int hueDeg, int satPermille, int valPermille, byte flag = 129)
             => Convert.ToBase64String(BuildSegmentPayloadBytes(zoneOneBased, hueDeg, satPermille, valPermille, flag));
 

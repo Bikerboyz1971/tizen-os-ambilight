@@ -13,7 +13,7 @@ namespace Service
     // - Thread dedie avec boite aux lettres 1-slot (aucun blocage de Capture.cs, abandon des trames obsoletes)
     // - Connexion TCP persistante, handshake 3 passes (0x03 -> 0x04 -> 0x05) et Heartbeat (0x09)
     // - Lissage temporel RGB exponentiel + coupures de scene rapides
-    // - DPS61 unitaire seulement, dernier frame disponible, plafond 4 commandes/s et priorite equitable.
+    // - DPS61 unitaire ou groupes TEST (3/6), dernier frame disponible, plafond 4 cmd/s, repli sur erreur.
     // - Ruban TEST en U (gauche, haut, droite), sans zone basse.
     // - Comptage et gestion adaptative des erreurs 904, 905 et 914 (avec anti-verrouillage sur 914)
     sealed class LscTuyaOutput : IDisposable
@@ -61,6 +61,10 @@ namespace Service
         private int _consecutive914;
         private int _dynamicMinIntervalMs;
         private int _stableCommands;
+        private readonly int[][] _preciseGroups;
+        private readonly int[][] _selectedGroups;
+        private volatile bool _groupFallback;
+        private bool _groupSent;
         private int[] _waitingCycles;
         private long _sessionReadyAt;
         private int TargetIntervalMs => Math.Max(SafeControlIntervalMs, 500 / Math.Max(1, _settings.MaxFps));
@@ -78,6 +82,12 @@ namespace Service
             _settings = settings;
             _log = log;
             _dynamicMinIntervalMs = TargetIntervalMs;
+            int zones = Math.Clamp(settings.Segments, 1, 20);
+            _preciseGroups = BuildZoneGroups(zones, settings.Clockwise, settings.StartOffset, 0);
+            // 5/6 are explicit mode selections in the pre-existing maxFps field.
+            // Legacy values, including 2 and 4, still mean precise. No config migration.
+            int mode = settings.MaxFps == 5 ? 3 : settings.MaxFps == 6 ? 6 : 0;
+            _selectedGroups = mode == 0 ? _preciseGroups : BuildZoneGroups(zones, settings.Clockwise, settings.StartOffset, mode);
         }
 
         public LscTuyaSettings Settings => _settings;
@@ -132,7 +142,7 @@ namespace Service
             w.WriteNumber("err904", Volatile.Read(ref _err904));
             w.WriteNumber("err905", Volatile.Read(ref _err905));
             w.WriteNumber("err914", Volatile.Read(ref _err914));
-            w.WriteString("lastError", _lastError);
+            w.WriteString("lastError", _groupFallback ? "Repli Precise (commande groupee ou connexion en erreur). " + (_lastError ?? "") : _lastError);
             w.WriteEndObject();
         }
 
@@ -330,6 +340,7 @@ namespace Service
 
         private void Handle914Lockout(string message)
         {
+            DisableGroupedAfterError();
             CloseSocket();
             Interlocked.Increment(ref _sendErrors);
             _lastError = message;
@@ -343,6 +354,9 @@ namespace Service
         {
             int zones = Math.Clamp(_settings.Segments, 1, 20);
             byte[] targetRgb = MapEdgesToZones(frame, zones, _settings.Clockwise, _settings.StartOffset);
+            var groups = _groupFallback ? _preciseGroups : _selectedGroups;
+            if (groups != _preciseGroups)
+                AverageGroupColors(targetRgb, groups);
 
             if (_smoothRgb == null || _smoothRgb.Length != targetRgb.Length)
             {
@@ -374,6 +388,7 @@ namespace Service
             for (int i = 0; i < zones; i++)
             {
                 int idx = (_roundRobinCursor + i) % zones;
+                if (groups[idx] == null) continue;
                 byte r = (byte)Math.Clamp((int)Math.Round(_smoothRgb[idx * 3]), 0, 255);
                 byte g = (byte)Math.Clamp((int)Math.Round(_smoothRgb[idx * 3 + 1]), 0, 255);
                 byte b = (byte)Math.Clamp((int)Math.Round(_smoothRgb[idx * 3 + 2]), 0, 255);
@@ -397,16 +412,19 @@ namespace Service
                 return;
             }
 
-            // Une seule commande unitaire par cycle. Nouvelle capture au cycle suivant.
-            // La priorite par anciennete empeche une zone de rester oubliee.
+            // Une seule commande par cycle, unitaire ou groupee: 4 cmd/s maximum.
             var item = SelectZone(candidates);
-            SendSingleZoneDps61(item.zoneIndex + 1, item.r, item.g, item.b, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-            // Etat transmis (pas une confirmation materielle). Invalidation sur rejet/reconnexion.
-            _lastSentRgb[item.zoneIndex * 3] = item.r;
-            _lastSentRgb[item.zoneIndex * 3 + 1] = item.g;
-            _lastSentRgb[item.zoneIndex * 3 + 2] = item.b;
-            _lastSentValid[item.zoneIndex] = true;
-            _waitingCycles[item.zoneIndex] = 0;
+            var members = groups[item.zoneIndex];
+            SendZoneDps61(members, item.r, item.g, item.b, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            // Cache de transmission (pas un ACK). En cas de rejet, tout est invalide.
+            foreach (int z in members)
+            {
+                _lastSentRgb[z * 3] = item.r;
+                _lastSentRgb[z * 3 + 1] = item.g;
+                _lastSentRgb[z * 3 + 2] = item.b;
+                _lastSentValid[z] = true;
+                _waitingCycles[z] = 0;
+            }
             _roundRobinCursor = (item.zoneIndex + 1) % zones;
             Interlocked.Increment(ref _framesSent);
             int before = _err904;
@@ -439,12 +457,15 @@ namespace Service
 
             // Ruban en U: gauche bleu, haut rouge, droite vert.
             int[] sideHues = { 240, 0, 120 };
+            var groups = _groupFallback ? _preciseGroups : _selectedGroups;
             for (int z = 0; z < zones; z++)
             {
                 if (Environment.TickCount64 >= Interlocked.Read(ref _testColorsUntilTicks)) break;
-                int physicalZone = PhysicalZoneIndex(z, zones, _settings.Clockwise, _settings.StartOffset) + 1;
+                int physicalZone = PhysicalZoneIndex(z, zones, _settings.Clockwise, _settings.StartOffset);
+                var members = groups[physicalZone];
+                if (members == null) continue;
                 int side = ThreeSidePosition(z, zones).side;
-                string b64 = Tuya35Protocol.BuildSegmentBase64(physicalZone, sideHues[side], 1000, valPermille);
+                string b64 = SegmentBase64(members, sideHues[side], 1000, valPermille);
                 var dps = new Dictionary<string, object> { [Tuya35Protocol.DpsSegmented] = b64 };
                 byte[] plain = Tuya35Protocol.BuildControlNewPlaintext(dps, nowUnix);
                 SendFrame(_sessionKey, Tuya35Protocol.CmdControlNew, plain);
@@ -457,13 +478,13 @@ namespace Service
             Interlocked.Increment(ref _framesSent);
         }
 
-        private void SendSingleZoneDps61(int zoneOneBased, byte r, byte g, byte b, long unixTs)
+        private void SendZoneDps61(int[] members, byte r, byte g, byte b, long unixTs)
         {
             var (h, s, v) = Tuya35Protocol.RgbToHsvTuya(r, g, b);
             int sScaled = Math.Clamp((int)Math.Round(s * _settings.Saturation), 0, 1000);
             int vScaled = Math.Clamp((int)Math.Round(v * _settings.Brightness), 0, 1000);
 
-            string b64 = Tuya35Protocol.BuildSegmentBase64(zoneOneBased, h, sScaled, vScaled);
+            string b64 = SegmentBase64(members, h, sScaled, vScaled);
             var dps = new Dictionary<string, object>
             {
                 [Tuya35Protocol.DpsSegmented] = b64
@@ -471,6 +492,25 @@ namespace Service
             byte[] plain = Tuya35Protocol.BuildControlNewPlaintext(dps, unixTs);
             SendFrame(_sessionKey, Tuya35Protocol.CmdControlNew, plain);
             Interlocked.Increment(ref _commandsSent);
+        }
+
+        private string SegmentBase64(int[] members, int h, int s, int v)
+        {
+            if (members.Length == 1) return Tuya35Protocol.BuildSegmentBase64(members[0] + 1, h, s, v);
+            var indices = new int[members.Length];
+            for (int i = 0; i < members.Length; i++) indices[i] = members[i] + 1;
+            _groupSent = true;
+            return Convert.ToBase64String(Tuya35Protocol.BuildGroupedSegmentPayloadBytes(indices, h, s, v));
+        }
+
+        private void DisableGroupedAfterError()
+        {
+            if (!_groupSent || _groupFallback) return;
+            _groupFallback = true;
+            _lastSentRgb = null;
+            _smoothRgb = null;
+            _stableCommands = 0;
+            _log("LscTuyaFallback", "Grouped mode disabled after error; precise mode active.");
         }
 
         private void SendFrame(byte[] key, uint cmd, ReadOnlySpan<byte> plaintext)
@@ -558,6 +598,7 @@ namespace Service
 
         private void ThrottleOnProtocolError(int code, string detail)
         {
+            DisableGroupedAfterError();
             _dynamicMinIntervalMs = Math.Min(2000, Math.Max(500, _dynamicMinIntervalMs * 2));
             _stableCommands = 0;
             _lastSentRgb = null;
@@ -567,6 +608,44 @@ namespace Service
 
         // Position along a 16:9 U: bottom-left -> top-left -> top-right -> bottom-right.
         // Screen sampling order is top/right/bottom/left. Bottom samples are intentionally excluded.
+        // Representative indexed by physical zone. Non-representatives are null.
+        // 3 = one group per side; 6 = two per side; 0 = exact, single-zone.
+        internal static int[][] BuildZoneGroups(int zones, bool clockwise, int startOffset, int mode)
+        {
+            var byRep = new int[zones][];
+            if (mode == 0)
+            {
+                for (int z = 0; z < zones; z++) byRep[z] = new[] { z };
+                return byRep;
+            }
+            var buckets = new List<int>[mode];
+            for (int i = 0; i < mode; i++) buckets[i] = new List<int>();
+            for (int z = 0; z < zones; z++)
+            {
+                var (side, fraction) = ThreeSidePosition(z, zones);
+                int bucket = mode == 3 ? side : side * 2 + (fraction >= 0.5 ? 1 : 0);
+                buckets[bucket].Add(PhysicalZoneIndex(z, zones, clockwise, startOffset));
+            }
+            foreach (var b in buckets)
+                if (b.Count != 0) byRep[b[0]] = b.ToArray();
+            return byRep;
+        }
+
+        internal static void AverageGroupColors(byte[] rgb, int[][] groups)
+        {
+            foreach (var g in groups)
+            {
+                if (g == null || g.Length == 1) continue;
+                for (int c = 0; c < 3; c++)
+                {
+                    int sum = 0;
+                    foreach (int z in g) sum += rgb[z * 3 + c];
+                    byte avg = (byte)((sum + g.Length / 2) / g.Length);
+                    foreach (int z in g) rgb[z * 3 + c] = avg;
+                }
+            }
+        }
+
         internal static (int side, double fraction) ThreeSidePosition(int index, int zones)
         {
             double pos = (index + 0.5) * 34.0 / zones; // 9 + 16 + 9
@@ -611,6 +690,7 @@ namespace Service
 
         private void FailAndBackoff(int code, string reason)
         {
+            DisableGroupedAfterError();
             CloseSocket();
             _stableCommands = 0;
             _dynamicMinIntervalMs = Math.Min(2000, Math.Max(500, _dynamicMinIntervalMs * 2));

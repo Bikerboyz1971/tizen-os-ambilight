@@ -89,6 +89,7 @@ export function Outputs(p: ScreenProps) {
   }, [feedback]);
 
   const lscOn = !!outputs?.lscTuya?.enabled;
+  const modeName = lscDraft.maxFps === '5' ? 'Rapide · 3' : lscDraft.maxFps === '6' ? 'Equilibre · 6' : 'Precis · 20';
   const hasSavedKey = !!outputs?.lscTuya?.hasLocalKey;
   const espOn = !!outputs?.esp32.enabled;
   const hdrOn = !!outputs?.hyperhdr.enabled;
@@ -193,7 +194,8 @@ export function Outputs(p: ScreenProps) {
 
   const runLscTest = async (cmd: 'lsc-test-connection' | 'lsc-test-colors', msg: string) => {
     if (!lscOn || lscDirty) {
-      const ok = await applyLsc(true, cmd === 'lsc-test-connection' ? { autoActivate: false } : undefined);
+      // Connection tests must never silently turn off saved Auto TV.
+      const ok = await applyLsc(true);
       if (!ok) return;
     }
     setError(null);
@@ -247,6 +249,13 @@ export function Outputs(p: ScreenProps) {
       setLscDraft((c) => ({ ...c, clockwise: next }));
       setLscDirty(true);
       if (lscOn) await applyLsc(true, { clockwise: next });
+      return;
+    }
+    if (id === 'lf-maxFps') {
+      const next = lscDraft.maxFps === '6' ? '5' : lscDraft.maxFps === '5' ? '2' : '6';
+      setLscDraft((c) => ({ ...c, maxFps: next }));
+      setLscDirty(true);
+      if (lscOn) await applyLsc(true, { maxFps: next });
       return;
     }
     if (id === 'lsc-apply') { await applyLsc(true); return; }
@@ -363,9 +372,13 @@ export function Outputs(p: ScreenProps) {
                 hint={hasSavedKey ? 'Cle deja enregistree · laisser vide pour la garder' : '16 caracteres exacts requis'}
                 value={lscDraft.localKey} focused={f('lf-localKey')} editing={editingLsc?.id === 'localKey'}
                 onInput={(v) => updateLscField('localKey', v)} onEnd={endEditLsc} />
-              <Field id="lf-maxFps" label="Frequence max (FPS)" numeric hint="Cadence cible ; 2 = 4 commandes/s maximum"
-                value={lscDraft.maxFps} focused={f('lf-maxFps')} editing={editingLsc?.id === 'maxFps'}
-                onInput={(v) => updateLscField('maxFps', v)} onEnd={endEditLsc} />
+              <div class={`out-field${f('lf-maxFps') ? ' focused' : ''}`}>
+                <div class="out-field-text">
+                  <span class="out-field-label">Mode de rendu</span>
+                  <span class="out-field-hint">OK : Precis, Equilibre, Rapide · 4 cmd/s max</span>
+                </div>
+                <Button focused={f('lf-maxFps')} tabIndex={-1}>{modeName}</Button>
+              </div>
             </div>
 
             <div class="out-conn" role="status">
