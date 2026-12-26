@@ -61,6 +61,15 @@ namespace Service
         private int _consecutive914;
         private int _dynamicMinIntervalMs;
         private int _stableCommands;
+        private long _lastThrottleAt;
+        private long _lastDpsAt;
+        private long _actualIntervalMs = -1;
+        private long _writeMs = -1;
+        private long _frameAgeMs = -1;
+        private long _replyMs = -1;
+        private long _calibrationMs = -1;
+        private long _lastDpsStartedAt;
+        private uint _lastDpsSequence;
         private readonly int[][] _preciseGroups;
         private readonly int[][] _selectedGroups;
         private volatile bool _groupFallback;
@@ -142,8 +151,23 @@ namespace Service
             w.WriteNumber("err904", Volatile.Read(ref _err904));
             w.WriteNumber("err905", Volatile.Read(ref _err905));
             w.WriteNumber("err914", Volatile.Read(ref _err914));
+            int groups = 0;
+            foreach (var group in _groupFallback ? _preciseGroups : _selectedGroups)
+                if (group != null) groups++;
+            w.WriteNumber("effectiveGroups", groups);
+            w.WriteNumber("intervalMs", Volatile.Read(ref _dynamicMinIntervalMs));
+            WriteMeasurement(w, "actualIntervalMs", Interlocked.Read(ref _actualIntervalMs));
+            WriteMeasurement(w, "writeMs", Interlocked.Read(ref _writeMs));
+            WriteMeasurement(w, "frameAgeMs", Interlocked.Read(ref _frameAgeMs));
+            WriteMeasurement(w, "replyMs", Interlocked.Read(ref _replyMs));
+            WriteMeasurement(w, "calibrationMs", Interlocked.Read(ref _calibrationMs));
             w.WriteString("lastError", _groupFallback ? "Repli Precise (commande groupee ou connexion en erreur). " + (_lastError ?? "") : _lastError);
             w.WriteEndObject();
+        }
+
+        private static void WriteMeasurement(Utf8JsonWriter w, string name, long value)
+        {
+            if (value < 0) w.WriteNull(name); else w.WriteNumber(name, value);
         }
 
         private void WorkerLoop()
@@ -163,6 +187,7 @@ namespace Service
                         CloseSocket();
                         _backoffMs = 1000;
                         _dynamicMinIntervalMs = TargetIntervalMs;
+                        _lastThrottleAt = Environment.TickCount64;
                         _stableCommands = 0;
                     }
 
@@ -318,6 +343,11 @@ namespace Service
             _sessionKey = Tuya35Crypto.DeriveSessionKeyV35(_localKeyBytes, clientNonce, deviceNonce);
             _sessionReady = true;
             _sessionReadyAt = Environment.TickCount64;
+            _lastThrottleAt = _sessionReadyAt;
+            _lastDpsAt = 0;
+            _lastDpsSequence = 0;
+            Interlocked.Exchange(ref _actualIntervalMs, -1);
+            Interlocked.Exchange(ref _replyMs, -1);
             Volatile.Write(ref _consecutive914, 0);
             _stableCommands = 0;
             _lastSentRgb = null;
@@ -413,9 +443,10 @@ namespace Service
             }
 
             // Une seule commande par cycle, unitaire ou groupee: 4 cmd/s maximum.
-            var item = SelectZone(candidates);
+            var item = SelectZone(candidates, groups != _preciseGroups);
             var members = groups[item.zoneIndex];
             SendZoneDps61(members, item.r, item.g, item.b, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            Interlocked.Exchange(ref _frameAgeMs, Math.Max(0, Environment.TickCount64 - frame.CreatedAtTicks));
             // Cache de transmission (pas un ACK). En cas de rejet, tout est invalide.
             foreach (int z in members)
             {
@@ -429,21 +460,35 @@ namespace Service
             Interlocked.Increment(ref _framesSent);
             int before = _err904;
             DrainIncoming(_socket, _sessionKey);
-            if (_sessionReady && _err904 == before && ++_stableCommands >= 16)
+            if (_sessionReady && _err904 == before) RecoverCadence();
+        }
+
+        // Only progress after multiple successful writes and a quiet period. The old
+        // 50 ms / 16 writes rule could take minutes to recover from 2 seconds.
+        internal static int RecoveredInterval(int current, int target, int stable, long quietMs)
+            => stable >= 4 && quietMs >= 2000 ? Math.Max(target, current / 2) : current;
+
+        private void RecoverCadence()
+        {
+            _stableCommands = Math.Min(16, _stableCommands + 1);
+            long now = Environment.TickCount64;
+            int next = RecoveredInterval(_dynamicMinIntervalMs, TargetIntervalMs, _stableCommands, now - _lastThrottleAt);
+            if (next != _dynamicMinIntervalMs)
             {
+                _dynamicMinIntervalMs = next;
+                _lastThrottleAt = now;
                 _stableCommands = 0;
-                _dynamicMinIntervalMs = Math.Max(TargetIntervalMs, _dynamicMinIntervalMs - 50);
-                _lastError = null;
+                _log("LscTuyaRecovery", Invariant($"intervalMs={next}"));
             }
         }
 
         internal static (int zoneIndex, int delta, byte r, byte g, byte b, int age) SelectZone(
-            List<(int zoneIndex, int delta, byte r, byte g, byte b, int age)> candidates)
+            List<(int zoneIndex, int delta, byte r, byte g, byte b, int age)> candidates, bool grouped = false)
         {
             var best = candidates[0];
             foreach (var c in candidates)
             {
-                bool older = (c.age >= 8 || best.age >= 8) && c.age != best.age;
+                bool older = (grouped || c.age >= 8 || best.age >= 8) && c.age != best.age;
                 if (older ? c.age > best.age : c.delta > best.delta) best = c;
             }
             return best;
@@ -452,6 +497,7 @@ namespace Service
         private void SendCalibrationPattern()
         {
             int zones = Math.Clamp(_settings.Segments, 1, 20);
+            long calibrationStart = Environment.TickCount64;
             long nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             int valPermille = Math.Clamp((int)Math.Round(_settings.Brightness * 1000.0), 150, 1000);
 
@@ -468,12 +514,12 @@ namespace Service
                 string b64 = SegmentBase64(members, sideHues[side], 1000, valPermille);
                 var dps = new Dictionary<string, object> { [Tuya35Protocol.DpsSegmented] = b64 };
                 byte[] plain = Tuya35Protocol.BuildControlNewPlaintext(dps, nowUnix);
-                SendFrame(_sessionKey, Tuya35Protocol.CmdControlNew, plain);
-                Interlocked.Increment(ref _commandsSent);
+                SendDpsFrame(plain);
                 int before = _err904;
                 DrainIncoming(_socket, _sessionKey);
                 if (_err904 != before || !_sessionReady) break;
             }
+            Interlocked.Exchange(ref _calibrationMs, Math.Max(0, Environment.TickCount64 - calibrationStart));
             _lastSentRgb = null;
             Interlocked.Increment(ref _framesSent);
         }
@@ -490,7 +536,12 @@ namespace Service
                 [Tuya35Protocol.DpsSegmented] = b64
             };
             byte[] plain = Tuya35Protocol.BuildControlNewPlaintext(dps, unixTs);
-            SendFrame(_sessionKey, Tuya35Protocol.CmdControlNew, plain);
+            SendDpsFrame(plain);
+        }
+
+        private void SendDpsFrame(byte[] plain)
+        {
+            SendFrame(_sessionKey, Tuya35Protocol.CmdControlNew, plain, true);
             Interlocked.Increment(ref _commandsSent);
         }
 
@@ -513,7 +564,7 @@ namespace Service
             _log("LscTuyaFallback", "Grouped mode disabled after error; precise mode active.");
         }
 
-        private void SendFrame(byte[] key, uint cmd, ReadOnlySpan<byte> plaintext)
+        private void SendFrame(byte[] key, uint cmd, ReadOnlySpan<byte> plaintext, bool dps = false)
         {
             if (cmd == Tuya35Protocol.CmdControlNew)
             {
@@ -524,6 +575,7 @@ namespace Service
             var sock = _socket ?? throw new SocketException((int)SocketError.NotConnected);
             uint seq = ++_seq;
             byte[] frame = Tuya35Protocol.EncodeFrameV35(key, seq, cmd, plaintext);
+            long writeStart = Environment.TickCount64;
             int sent = 0;
             while (sent < frame.Length)
             {
@@ -532,6 +584,15 @@ namespace Service
                 sent += n;
             }
             if (cmd == Tuya35Protocol.CmdControlNew) _lastControlAt = Environment.TickCount64;
+            if (dps)
+            {
+                long now = Environment.TickCount64;
+                if (_lastDpsAt != 0) Interlocked.Exchange(ref _actualIntervalMs, Math.Max(0, now - _lastDpsAt));
+                _lastDpsAt = now;
+                Interlocked.Exchange(ref _writeMs, Math.Max(0, now - writeStart));
+                _lastDpsStartedAt = writeStart;
+                _lastDpsSequence = seq;
+            }
         }
 
         private Tuya35Protocol.DecodedPacket WaitHandshakePacket(Socket sock, byte[] key, int timeoutMs, out int errCode, out string errDetail)
@@ -592,6 +653,9 @@ namespace Service
                         Interlocked.Increment(ref _err904);
                         ThrottleOnProtocolError(904, Invariant($"Code retour boitier non nul ({rc})."));
                     }
+                    else if (pkt != null && pkt.Command == Tuya35Protocol.CmdControlNew &&
+                        pkt.Sequence == _lastDpsSequence && _lastDpsSequence != 0)
+                        Interlocked.Exchange(ref _replyMs, Math.Max(0, Environment.TickCount64 - _lastDpsStartedAt));
                 }
             }
         }
@@ -601,6 +665,7 @@ namespace Service
             DisableGroupedAfterError();
             _dynamicMinIntervalMs = Math.Min(2000, Math.Max(500, _dynamicMinIntervalMs * 2));
             _stableCommands = 0;
+            _lastThrottleAt = Environment.TickCount64;
             _lastSentRgb = null;
             _lastError = Invariant($"Erreur {code}: {detail ?? "charge utile refusee"} (cadence ajustee)");
             _log("LscTuyaThrottle", Invariant($"code={code} intervalMs={_dynamicMinIntervalMs}"));
@@ -694,6 +759,7 @@ namespace Service
             CloseSocket();
             _stableCommands = 0;
             _dynamicMinIntervalMs = Math.Min(2000, Math.Max(500, _dynamicMinIntervalMs * 2));
+            _lastThrottleAt = Environment.TickCount64;
             Interlocked.Increment(ref _sendErrors);
             _lastError = reason;
             int wait = _backoffMs;

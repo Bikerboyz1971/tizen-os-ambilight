@@ -42,6 +42,14 @@ namespace Service
             var candidates = new List<(int zoneIndex, int delta, byte r, byte g, byte b, int age)> { (0, 200, 0,0,0,1), (1, 100,0,0,0,8) };
             Check(LscTuyaOutput.SelectZone(candidates).zoneIndex == 1, "LSC older change cannot starve");
 
+            var groupedCandidates = new List<(int zoneIndex, int delta, byte r, byte g, byte b, int age)> { (0, 255, 0,0,0,1), (5, 11,0,0,0,2) };
+            Check(LscTuyaOutput.SelectZone(groupedCandidates, true).zoneIndex == 5, "LSC grouped scheduler serves older side first");
+            Check(LscTuyaOutput.RecoveredInterval(2000,250,3,2000) == 2000, "LSC recovery requires four stable writes");
+            Check(LscTuyaOutput.RecoveredInterval(2000,250,4,1999) == 2000, "LSC recovery requires quiet period");
+            Check(LscTuyaOutput.RecoveredInterval(2000,250,4,2000) == 1000 &&
+                LscTuyaOutput.RecoveredInterval(1000,250,4,2000) == 500 &&
+                LscTuyaOutput.RecoveredInterval(500,250,4,2000) == 250 &&
+                LscTuyaOutput.RecoveredInterval(250,250,4,2000) == 250, "LSC bounded recovery 2000 to 250 ms");
             // Grouping geometry: partition every actual segment once, even reversed/offset.
             foreach (int mode in new[] {3,6})
             {
@@ -160,6 +168,11 @@ namespace Service
                 while (!server.IsCompleted && Environment.TickCount64 < end)
                 { output.Offer(SolidEdge(255,0,0)); Thread.Sleep(25); }
                 Check(server.Status == TaskStatus.RanToCompletion, "LSC grouped loopback pacing / no ACK / explicit reject -> singleton");
+                using var diagnostic = JsonDocument.Parse(StatusJson.Build(output.WriteStatus));
+                var d = diagnostic.RootElement;
+                Check(d.GetProperty("effectiveGroups").GetInt32() == 20 && d.GetProperty("intervalMs").GetInt32() >= 250 &&
+                    d.GetProperty("actualIntervalMs").GetInt64() >= 220 && d.GetProperty("writeMs").GetInt64() >= 0 &&
+                    d.GetProperty("frameAgeMs").GetInt64() >= 0, "LSC status exposes actual fallback and measured timing");
                 if (server.IsFaulted) Console.WriteLine(server.Exception?.GetBaseException().Message);
             }
             listener.Stop();

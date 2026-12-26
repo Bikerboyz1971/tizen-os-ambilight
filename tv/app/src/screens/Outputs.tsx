@@ -322,6 +322,9 @@ export function Outputs(p: ScreenProps) {
       : lscActive.connected
         ? `Negociation de session 3.5… (${lscActive.endpoint})`
         : `Hors ligne (${lscActive.endpoint})`;
+  const ms = (n: number | null | undefined) => n == null ? '—' : `${n} ms`;
+  const liveCadence = lscActive?.effectiveGroups === undefined ? null : `${lscActive.effectiveGroups} groupes actifs · intervalle ${ms(lscActive.intervalMs)} / reel ${ms(lscActive.actualIntervalMs)}`;
+  const liveLatency = lscActive?.effectiveGroups === undefined ? null : `Capture→envoi ${ms(lscActive.frameAgeMs)} · TCP ${ms(lscActive.writeMs)} · reponse ${ms(lscActive.replyMs)} · test ${ms(lscActive.calibrationMs)}`;
   const lscDiag = lscActive
     ? `Trames envoyees : ${lscActive.framesSent} · Commandes DPS 61 : ${lscActive.commandsSent} · Ignorees : ${lscActive.framesDropped} · Erreurs 904/905/914 : ${lscActive.err904} / ${lscActive.err905} / ${lscActive.err914}${lscActive.lastError ? ` · ${lscActive.lastError}` : ''}`
     : 'Saisissez IP, Device ID et Cle locale (stockee uniquement dans le repertoire prive de la TV).';
@@ -385,6 +388,8 @@ export function Outputs(p: ScreenProps) {
               <StatusDot tone={lscTone} />
               <span class="out-conn-text">
                 <span class={`out-conn-title tone-${lscTone}`}>{lscStateTitle}</span>
+                {liveCadence && <span class="out-card-sub"><strong>{liveCadence}</strong></span>}
+                {liveLatency && <span class="out-card-sub">{liveLatency}</span>}
                 <span class="out-card-sub">{lscDiag}</span>
               </span>
             </div>

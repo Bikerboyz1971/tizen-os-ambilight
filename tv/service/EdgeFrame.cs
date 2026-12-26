@@ -12,6 +12,7 @@ namespace Service
     // This is also the payload layout of the ESP32 UDP frame (docs/NETWORKING.md).
     sealed class EdgeFrame
     {
+        public long CreatedAtTicks { get; } = Environment.TickCount64;
         public int H { get; }
         public int V { get; }
         public byte[] Rgb { get; }

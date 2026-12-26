@@ -643,6 +643,13 @@
           "type": "integer",
           "minimum": 0
         },
+        "effectiveGroups": { "type": "integer", "minimum": 1 },
+        "intervalMs": { "type": "integer", "minimum": 0 },
+        "actualIntervalMs": { "type": ["integer", "null"], "minimum": 0 },
+        "writeMs": { "type": ["integer", "null"], "minimum": 0 },
+        "frameAgeMs": { "type": ["integer", "null"], "minimum": 0 },
+        "replyMs": { "type": ["integer", "null"], "minimum": 0 },
+        "calibrationMs": { "type": ["integer", "null"], "minimum": 0 },
         "lastError": {
           "type": [
             "string",

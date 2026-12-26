@@ -1441,6 +1441,34 @@ export interface LscTuyaOutputEnabled {
    * @minimum 0
    */
   err914: number
+  /**
+   * @minimum 1
+   */
+  effectiveGroups?: number
+  /**
+   * @minimum 0
+   */
+  intervalMs?: number
+  /**
+   * @minimum 0
+   */
+  actualIntervalMs?: number | null
+  /**
+   * @minimum 0
+   */
+  writeMs?: number | null
+  /**
+   * @minimum 0
+   */
+  frameAgeMs?: number | null
+  /**
+   * @minimum 0
+   */
+  replyMs?: number | null
+  /**
+   * @minimum 0
+   */
+  calibrationMs?: number | null
   lastError: string | null
 }
 
