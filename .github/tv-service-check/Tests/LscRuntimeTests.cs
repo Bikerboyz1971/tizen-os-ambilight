@@ -42,6 +42,30 @@ namespace Service
             var candidates = new List<(int zoneIndex, int delta, byte r, byte g, byte b, int age)> { (0, 200, 0,0,0,1), (1, 100,0,0,0,8) };
             Check(LscTuyaOutput.SelectZone(candidates).zoneIndex == 1, "LSC older change cannot starve");
 
+            // Simulate 48 consecutive eligible slots with a dominant side that changes
+            // on every frame. All 3 sides must get a slot within every 3 opportunities.
+            int TestWorstWait(bool rapid)
+            {
+                var age = new int[3];
+                int worst = 0;
+                for (int tick = 0; tick < 48; tick++)
+                {
+                    var changing = new List<(int zoneIndex, int delta, byte r, byte g, byte b, int age)>();
+                    for (int z = 0; z < 3; z++)
+                        changing.Add((z, z == 0 ? 255 : 16, 10,20,30, ++age[z]));
+                    var selected = LscTuyaOutput.SelectZone(changing, rapid);
+                    worst = Math.Max(worst, selected.age);
+                    age[selected.zoneIndex] = 0;
+                }
+                return worst;
+            }
+            Check(TestWorstWait(false) >= 8 && TestWorstWait(true) <= 3,
+                "LSC Rapide scheduling: maximum 3 eligible slots vs at least 8 before");
+            var only = new List<(int zoneIndex, int delta, byte r, byte g, byte b, int age)> { (2, 15, 20,40,60,1) };
+            Check(LscTuyaOutput.SelectZone(only, true) == only[0], "LSC Rapide does not send unchanged sides");
+            var tied = new List<(int zoneIndex, int delta, byte r, byte g, byte b, int age)> { (0, 15, 1,2,3,1), (1, 200,4,5,6,1) };
+            Check(LscTuyaOutput.SelectZone(tied, true) == tied[1], "LSC Rapide prioritizes bigger change when equally old; exact RGB retained");
+
             // Grouping geometry: partition every actual segment once, even reversed/offset.
             foreach (int mode in new[] {3,6})
             {

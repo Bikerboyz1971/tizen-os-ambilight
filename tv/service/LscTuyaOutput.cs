@@ -413,7 +413,10 @@ namespace Service
             }
 
             // Une seule commande par cycle, unitaire ou groupee: 4 cmd/s maximum.
-            var item = SelectZone(candidates);
+            // Rapide only: the oldest pending side wins; colour computation is unchanged.
+            // A continually changing side must not monopolize all transmission slots.
+            bool rapid = _settings.MaxFps == 5 && groups != _preciseGroups;
+            var item = SelectZone(candidates, rapid);
             var members = groups[item.zoneIndex];
             SendZoneDps61(members, item.r, item.g, item.b, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
             // Cache de transmission (pas un ACK). En cas de rejet, tout est invalide.
@@ -438,12 +441,12 @@ namespace Service
         }
 
         internal static (int zoneIndex, int delta, byte r, byte g, byte b, int age) SelectZone(
-            List<(int zoneIndex, int delta, byte r, byte g, byte b, int age)> candidates)
+            List<(int zoneIndex, int delta, byte r, byte g, byte b, int age)> candidates, bool rapid = false)
         {
             var best = candidates[0];
             foreach (var c in candidates)
             {
-                bool older = (c.age >= 8 || best.age >= 8) && c.age != best.age;
+                bool older = (rapid || c.age >= 8 || best.age >= 8) && c.age != best.age;
                 if (older ? c.age > best.age : c.delta > best.delta) best = c;
             }
             return best;
