@@ -1,0 +1,152 @@
+using System;
+using System.Buffers.Binary;
+using System.Collections.Generic;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace Service
+{
+    static partial class Program
+    {
+        private static EdgeFrame SolidEdge(byte r, byte g, byte b)
+        {
+            var rgb = new byte[42];
+            for (int i = 0; i < rgb.Length; i += 3)
+            { rgb[i] = r; rgb[i+1] = g; rgb[i+2] = b; }
+            return new EdgeFrame(5, 2, rgb);
+        }
+
+        private static void LscRuntimeTests()
+        {
+            // Distinct per-edge colors: yellow bottom must never become a U-zone.
+            var rgb = new byte[42];
+            var colors = new byte[][] { new byte[]{255,0,0}, new byte[]{0,255,0}, new byte[]{255,255,0}, new byte[]{0,0,255} };
+            var counts = new[] {5,2,5,2}; int cursor = 0;
+            for (int side = 0; side < 4; side++)
+                for (int j = 0; j < counts[side]; j++, cursor += 3)
+                    Buffer.BlockCopy(colors[side], 0, rgb, cursor, 3);
+            var frame = new EdgeFrame(5, 2, rgb);
+            var mapped = LscTuyaOutput.MapEdgesToZones(frame, 20, true, 0);
+            Check(mapped[2] == 255 && mapped[9*3] == 255 && mapped[19*3+1] == 255, "LSC U starts left, top red, ends right");
+            bool noBottom = true;
+            for (int i = 0; i < 20; i++) if (mapped[i*3] == 255 && mapped[i*3+1] == 255) noBottom = false;
+            Check(noBottom, "LSC U excludes bottom");
+            var reversed = LscTuyaOutput.MapEdgesToZones(frame, 20, false, 0);
+            var shifted = LscTuyaOutput.MapEdgesToZones(frame, 20, true, 1);
+            Check(reversed[1] == 255 && shifted[5] == 255 && shifted[1] == 255, "LSC U direction and start offset");
+            var candidates = new List<(int zoneIndex, int delta, byte r, byte g, byte b, int age)> { (0, 200, 0,0,0,1), (1, 100,0,0,0,8) };
+            Check(LscTuyaOutput.SelectZone(candidates).zoneIndex == 1, "LSC older change cannot starve");
+
+            // Actual loopback TCP session; no real IP or credentials. Verify the writer
+            // progresses without ACK, resends on rejection, and recovers after FIN.
+            var key = Encoding.ASCII.GetBytes("0123456789abcdef");
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            int stage = 0;
+            var server = Task.Run(() =>
+            {
+                using (var client = listener.AcceptTcpClient())
+                {
+                    client.ReceiveTimeout = 5000;
+                    var stream = client.GetStream();
+                    var session = LscMockHandshake(stream, key);
+                    var red = LscMockReadZone(stream, session);
+                    if (red.hue != 0) throw new IOException("expected red");
+                    // Deliberately omit ACK, real firmware ACK behavior is unconfirmed.
+                    Volatile.Write(ref stage, 1);
+                    var green = LscMockReadZone(stream, session);
+                    if (green.hue != 120) throw new IOException("expected green after missing ACK");
+                    var rejected = Tuya35Protocol.EncodeFrameV35(session, green.seq, Tuya35Protocol.CmdControlNew, new byte[]{0,0,0,1});
+                    stream.Write(rejected, 0, rejected.Length);
+                    var retried = LscMockReadZone(stream, session);
+                    if (retried.hue != 120) throw new IOException("expected rejected zone resend");
+                    Volatile.Write(ref stage, 2);
+                }
+                using (var client = listener.AcceptTcpClient())
+                {
+                    client.ReceiveTimeout = 5000;
+                    var session = LscMockHandshake(client.GetStream(), key);
+                    var blue = LscMockReadZone(client.GetStream(), session);
+                    if (blue.hue != 240) throw new IOException("expected blue after reconnect");
+                }
+            });
+            var settings = new LscTuyaSettings { Enabled = true, Host = "127.0.0.1", Port = port,
+                DeviceId = "synthetic", LocalKey = "0123456789abcdef", Segments = 1, SmoothingMs = 0, MaxFps = 2 };
+            using (var output = new LscTuyaOutput(settings, (_, _) => {}))
+            {
+                output.Start();
+                long end = Environment.TickCount64 + 15000;
+                while (!server.IsCompleted && Environment.TickCount64 < end)
+                {
+                    int s = Volatile.Read(ref stage);
+                    output.Offer(s == 0 ? SolidEdge(255,0,0) : s == 1 ? SolidEdge(0,255,0) : SolidEdge(0,0,255));
+                    Thread.Sleep(25);
+                }
+                Check(server.Status == TaskStatus.RanToCompletion, "LSC loopback no ACK / rejection / reconnect and current color");
+                if (server.IsFaulted) Console.WriteLine(server.Exception?.GetBaseException().Message);
+            }
+            listener.Stop();
+        }
+
+        private static byte[] LscMockHandshake(NetworkStream stream, byte[] key)
+        {
+            var first = LscMockRead(stream, key);
+            if (first.Command != Tuya35Protocol.CmdSessKeyNegStart || first.Plaintext.Length != 16)
+                throw new IOException("bad session start");
+            byte[] nonce = Encoding.ASCII.GetBytes("fedcba9876543210");
+            var body = new byte[48];
+            Buffer.BlockCopy(nonce, 0, body, 0, 16);
+            Buffer.BlockCopy(Tuya35Crypto.HmacSha256(key, first.Plaintext), 0, body, 16, 32);
+            var reply = Tuya35Protocol.EncodeFrameV35(key, first.Sequence, Tuya35Protocol.CmdSessKeyNegResp, body);
+            stream.Write(reply, 0, reply.Length);
+            var finish = LscMockRead(stream, key);
+            if (finish.Command != Tuya35Protocol.CmdSessKeyNegFinish ||
+                !Tuya35Crypto.FixedTimeEquals(finish.Plaintext, Tuya35Crypto.HmacSha256(key, nonce)))
+                throw new IOException("bad session finish");
+            return Tuya35Crypto.DeriveSessionKeyV35(key, first.Plaintext, nonce);
+        }
+
+        private static (int hue, uint seq) LscMockReadZone(NetworkStream stream, byte[] session)
+        {
+            while (true)
+            {
+                var p = LscMockRead(stream, session);
+                if (p.Command != Tuya35Protocol.CmdControlNew) continue;
+                using var doc = JsonDocument.Parse(p.Plaintext.AsMemory(15));
+                var dps = doc.RootElement.GetProperty("data").GetProperty("dps");
+                if (!dps.TryGetProperty(Tuya35Protocol.DpsSegmented, out var zone)) continue;
+                var b = Convert.FromBase64String(zone.GetString());
+                if (b.Length != 13 || b[11] != 129 || b[12] != 1)
+                    throw new IOException("not the validated single-zone format");
+                return (BinaryPrimitives.ReadUInt16BigEndian(b.AsSpan(5,2)), p.Sequence);
+            }
+        }
+
+        private static Tuya35Protocol.DecodedPacket LscMockRead(NetworkStream stream, byte[] key)
+        {
+            byte[] buf = new byte[8192];
+            int len = Tuya35Protocol.HeaderBytes;
+            stream.ReadExactly(buf.AsSpan(0,len));
+            int total = len + checked((int)BinaryPrimitives.ReadUInt32BigEndian(buf.AsSpan(14,4))) + Tuya35Protocol.FooterBytes;
+            stream.ReadExactly(buf.AsSpan(len,total-len));
+            if (BinaryPrimitives.ReadUInt32BigEndian(buf.AsSpan(0,4)) != Tuya35Protocol.PrefixV35 ||
+                BinaryPrimitives.ReadUInt32BigEndian(buf.AsSpan(total-4,4)) != Tuya35Protocol.SuffixV35)
+                throw new IOException("bad wire boundaries");
+            int cipherLen = total - 50;
+            var plain = Tuya35Crypto.DecryptGcm(key, buf.AsSpan(18,12), buf.AsSpan(30,cipherLen),
+                buf.AsSpan(30+cipherLen,16), buf.AsSpan(4,14));
+            return new Tuya35Protocol.DecodedPacket
+            {
+                Sequence = BinaryPrimitives.ReadUInt32BigEndian(buf.AsSpan(6,4)),
+                Command = BinaryPrimitives.ReadUInt32BigEndian(buf.AsSpan(10,4)),
+                Plaintext = plain
+            };
+        }
+    }
+}

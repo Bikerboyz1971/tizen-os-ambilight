@@ -251,7 +251,7 @@ export function Outputs(p: ScreenProps) {
     }
     if (id === 'lsc-apply') { await applyLsc(true); return; }
     if (id === 'lsc-test-conn') { await runLscTest('lsc-test-connection', 'Test de connexion TCP 6668 / session Tuya 3.5…'); return; }
-    if (id === 'lsc-test-colors') { await runLscTest('lsc-test-colors', 'Test multizone DPS 61 (Rouge/Vert/Jaune/Bleu)…'); return; }
+    if (id === 'lsc-test-colors') { await runLscTest('lsc-test-colors', 'Test 3 cotes (Gauche bleu / Haut rouge / Droite vert)…'); return; }
     if (id.startsWith('lf-')) {
       const fid = id.slice(3) as LscFieldId;
       setError(null);
@@ -363,7 +363,7 @@ export function Outputs(p: ScreenProps) {
                 hint={hasSavedKey ? 'Cle deja enregistree · laisser vide pour la garder' : '16 caracteres exacts requis'}
                 value={lscDraft.localKey} focused={f('lf-localKey')} editing={editingLsc?.id === 'localKey'}
                 onInput={(v) => updateLscField('localKey', v)} onEnd={endEditLsc} />
-              <Field id="lf-maxFps" label="Frequence max (FPS)" numeric hint="Cadence cible ; TEST 4 commandes/s maximum"
+              <Field id="lf-maxFps" label="Frequence max (FPS)" numeric hint="Cadence cible ; 2 = 4 commandes/s maximum"
                 value={lscDraft.maxFps} focused={f('lf-maxFps')} editing={editingLsc?.id === 'maxFps'}
                 onInput={(v) => updateLscField('maxFps', v)} onEnd={endEditLsc} />
             </div>
@@ -388,7 +388,7 @@ export function Outputs(p: ScreenProps) {
             <div class="out-card-head">
               <div class="out-card-titles">
                 <h2 id="out-lsc-cal">Calibration & Rendu Bandeau</h2>
-                <span class="out-card-sub">Segments DPS 61, orientation, luminosite, saturation et fluidite</span>
+                <span class="out-card-sub">Ruban 3 cotes : gauche, haut, droite (sans bas)</span>
               </div>
               <Button focused={f('lsc-auto')} tabIndex={-1}>
                 Auto TV : {lscDraft.autoActivate ? 'Oui' : 'Non'}
@@ -402,7 +402,7 @@ export function Outputs(p: ScreenProps) {
               <Field id="lf-segments" label="Nombre de segments" numeric hint="1–20 zones independantes (ex. 20)"
                 value={lscDraft.segments} focused={f('lf-segments')} editing={editingLsc?.id === 'segments'}
                 onInput={(v) => updateLscField('segments', v)} onEnd={endEditLsc} />
-              <Field id="lf-startOffset" label="Point de depart" numeric hint="Decalage zone 1 (0 = coin haut-gauche)"
+              <Field id="lf-startOffset" label="Point de depart" numeric hint="Decalage zone 1 (0 = bas gauche si horaire)"
                 value={lscDraft.startOffset} focused={f('lf-startOffset')} editing={editingLsc?.id === 'startOffset'}
                 onInput={(v) => updateLscField('startOffset', v)} onEnd={endEditLsc} />
               <Field id="lf-brightness" label="Luminosite (%)" numeric hint="0–100 %"

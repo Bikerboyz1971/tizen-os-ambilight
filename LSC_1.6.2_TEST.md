@@ -1,0 +1,6 @@
+# LSC 1.6.2 TEST
+Base exacte 1.6.0 (0796b3b445a565fae1e9a59764d6460457bf9353). 1.6.1 non validee: couleurs figees et perte de connexion sur LSC reel. Cause non prouvee. Aucun regroupement DPS61 repris.
+- Un seul segment par commande, format binaire 13 octets identique 1.6.0. Plafond 4 commandes/s (FPS 2 ou plus), cadence 2 commandes/s si FPS 1. Mailbox derniere capture, priorite delta et anciennete. Cache de transmission invalide sur rejet/reconnexion; ne suppose pas d'ACK obligatoire (firmware non confirme). Cadence reduite sur erreur puis retour progressif. Temporisation TCP et verrouillage 914 conserves.
+- Calibration U specifique a cette branche TEST: gauche bleu, haut rouge, droite vert. Hypothese 16:9 et longueur des segments proportionnelle aux cotes. 20 zones, sens et decalage restent parametrables. Aucun nouveau champ de configuration; retour possible a la branche 1.6.0 (sous reserve des restrictions de version du TV-Store). Pas de bande basse. Pas de recadrage des bandes noires.
+- Tests: mapping et orientation, non-famine, service TCP simule avec handshake, DPS61 unitaire, absence ACK, refus et renvoi, FIN et reconnexion. Tests CI existants.
+- Aucune cle, adresse locale personnelle ni identifiant reel. Identifiants de paquet inchanges.

@@ -28,6 +28,7 @@ namespace Service
             EdgeImageTests();
             ProtocolTests();
             LscWireTests();
+            LscRuntimeTests();
             ConfigTests();
             CommandConfigTests();
             SavedConfigTests();

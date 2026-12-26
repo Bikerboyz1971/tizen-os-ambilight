@@ -11,6 +11,7 @@
 
   <ItemGroup>
     <Compile Include="Program.cs" />
+    <Compile Include="LscRuntimeTests.cs" />
     <Compile Include="../../../tv/service/Config.cs" />
     <Compile Include="../../../tv/service/Discovery.cs" />
     <Compile Include="../../../tv/service/Esp32Output.cs" />
