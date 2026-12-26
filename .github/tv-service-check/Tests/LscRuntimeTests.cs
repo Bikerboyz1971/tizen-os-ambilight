@@ -123,6 +123,60 @@ namespace Service
             }
             listener.Stop();
             LscGroupedRuntimeTest();
+            LscTurboExactRuntimeTest();
+        }
+
+        private static void LscTurboExactRuntimeTest()
+        {
+            var candidates = new List<(int zoneIndex, int delta, byte r, byte g, byte b, int age)> {
+                (0, 255, 255, 0, 0, 1), (2, 255, 0, 255, 0, 1),
+                (5, 255, 255, 0, 0, 1), (7, 255, 254, 0, 0, 1) };
+            var matches = LscTuyaOutput.MatchingZones(candidates[0], candidates);
+            Check(matches.Length == 2 && matches[0] == 0 && matches[1] == 5,
+                "Turbo batches only exact RGB; adjacent and different hues preserved");
+            var key = Encoding.ASCII.GetBytes("0123456789abcdef");
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            int stage = 0;
+            var server = Task.Run(() =>
+            {
+                using var client = listener.AcceptTcpClient();
+                client.ReceiveTimeout = 5000;
+                var stream = client.GetStream();
+                var session = LscMockHandshake(stream, key);
+                foreach (int hue in new[] {60,240,120})
+                {
+                    var p = LscMockReadDps(stream, session);
+                    if (p.bytes.Length != 32 || p.bytes[11] != 148 ||
+                        BinaryPrimitives.ReadUInt16BigEndian(p.bytes.AsSpan(5,2)) != hue)
+                        throw new IOException("Turbo expected 20 exact-color segments and current hue");
+                    var seen = new HashSet<byte>(p.bytes.AsSpan(12).ToArray());
+                    if (seen.Count != 20 || !seen.Contains(1) || !seen.Contains(20))
+                        throw new IOException("Turbo incomplete physical zone coverage");
+                    Interlocked.Increment(ref stage);
+                }
+            });
+            var settings = new LscTuyaSettings { Enabled = true, Host = "127.0.0.1", Port = port,
+                DeviceId = "synthetic", LocalKey = "0123456789abcdef", Segments = 20,
+                Clockwise = false, SmoothingMs = 180, MaxFps = 7 };
+            using (var output = new LscTuyaOutput(settings, (_, _) => {}))
+            {
+                output.Start();
+                long end = Environment.TickCount64 + 12000;
+                bool tested = false;
+                while (!server.IsCompleted && Environment.TickCount64 < end)
+                {
+                    int phase = Volatile.Read(ref stage);
+                    if (phase == 1 && !tested) { output.TriggerTestConnection(); tested = true; }
+                    output.Offer(phase == 0 ? SolidEdge(255,255,0) : phase == 1 ? SolidEdge(0,0,255) : SolidEdge(0,255,0));
+                    Thread.Sleep(20);
+                }
+                Check(server.Status == TaskStatus.RanToCompletion && tested,
+                    "Turbo wire: yellow -> blue -> green, 20 zones, no ACK, healthy test does not reconnect");
+                if (server.IsFaulted) Console.WriteLine(server.Exception?.GetBaseException().Message);
+            }
+            listener.Stop();
         }
 
         private static void LscGroupedRuntimeTest()

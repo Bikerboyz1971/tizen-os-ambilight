@@ -67,6 +67,8 @@ namespace Service
         private bool _groupSent;
         private int[] _waitingCycles;
         private long _sessionReadyAt;
+        // Turbo is a bandwidth optimisation, not an unsafe command-rate increase.
+        private bool Turbo => _settings.MaxFps == 7 || _settings.MaxFps == 8;
         private int TargetIntervalMs => Math.Max(SafeControlIntervalMs, 500 / Math.Max(1, _settings.MaxFps));
 
         private long _framesSent;
@@ -115,8 +117,11 @@ namespace Service
         public void TriggerTestConnection()
         {
             Interlocked.Exchange(ref _pendingTestConn, 1);
-            Interlocked.Exchange(ref _nextConnectTicks, 0);
-            Volatile.Write(ref _consecutive914, 0);
+            if (!_sessionReady)
+            {
+                Interlocked.Exchange(ref _nextConnectTicks, 0);
+                Volatile.Write(ref _consecutive914, 0);
+            }
             Signal();
         }
 
@@ -158,7 +163,8 @@ namespace Service
                 try
                 {
                     bool testRequested = Interlocked.Exchange(ref _pendingTestConn, 0) == 1;
-                    if (testRequested)
+                    // A healthy session is already a successful connection test.
+                    if (testRequested && !_sessionReady)
                     {
                         CloseSocket();
                         _backoffMs = 1000;
@@ -212,6 +218,12 @@ namespace Service
                         continue;
                     }
 
+                    if (_calibrationSentFor != 0)
+                    {
+                        _calibrationSentFor = 0;
+                        _lastSentRgb = null;
+                        _smoothRgb = null;
+                    }
                     if (!_settings.AutoActivate) continue;
                     long elapsed = now - lastCycleAt;
                     if (now - _lastControlAt < _dynamicMinIntervalMs) continue;
@@ -219,6 +231,15 @@ namespace Service
                     if (frame == null) continue;
 
                     EnsurePower();
+                    if (Turbo)
+                    {
+                        long pause = _dynamicMinIntervalMs - (Environment.TickCount64 - _lastControlAt);
+                        if (pause > 0) token.WaitHandle.WaitOne((int)pause);
+                        token.ThrowIfCancellationRequested();
+                        DrainIncoming(_socket, _sessionKey);
+                        if (!_sessionReady) continue;
+                        frame = Interlocked.Exchange(ref _pendingFrame, null) ?? frame;
+                    }
                     ProcessAndSendFrame(frame, lastCycleAt == 0 ? 140 : (int)Math.Min(elapsed, 1000));
                     lastCycleAt = Environment.TickCount64;
                 }
@@ -254,25 +275,28 @@ namespace Service
                 ReceiveTimeout = HandshakeTimeoutMs
             };
 
+            // Publish the connecting socket so RequestStop cancels even a pending connect.
+            Interlocked.Exchange(ref _socket, sock);
             try
             {
+                _cts.Token.ThrowIfCancellationRequested();
                 var connectTask = sock.ConnectAsync(_settings.Host, _settings.Port);
                 if (!connectTask.Wait(ConnectTimeoutMs))
                     throw new TimeoutException(Invariant($"Connexion TCP vers {Endpoint} > {ConnectTimeoutMs} ms"));
             }
             catch
             {
-                sock.Dispose();
+                CloseSocket();
                 throw;
             }
 
-            if (_cts.IsCancellationRequested) { sock.Dispose(); return; }
-            _socket = sock;
+            _cts.Token.ThrowIfCancellationRequested();
             _powered = false;
             _connected = true;
             _sessionReady = false;
             _rxLen = 0;
             _seq = 0;
+            _groupSent = false;
 
             // Etape 1 : SESS_KEY_NEG_START (0x03) -> 16 octets clientNonce chiffres avec localKey
             byte[] clientNonce = new byte[Tuya35Crypto.NonceSize];
@@ -372,8 +396,13 @@ namespace Service
 
                 int tau = sceneCut ? Math.Min(40, _settings.SmoothingMs) : _settings.SmoothingMs;
                 double alpha = tau <= 0 ? 1.0 : (1.0 - Math.Exp(-dtMs / (double)tau));
-                for (int i = 0; i < targetRgb.Length; i++)
-                    _smoothRgb[i] += (targetRgb[i] - _smoothRgb[i]) * alpha;
+                for (int i = 0; i < targetRgb.Length; i += 3)
+                {
+                    bool cut = Turbo && Math.Max(Math.Abs(targetRgb[i] - _smoothRgb[i]),
+                        Math.Max(Math.Abs(targetRgb[i+1] - _smoothRgb[i+1]), Math.Abs(targetRgb[i+2] - _smoothRgb[i+2]))) >= 64;
+                    for (int c = 0; c < 3; c++)
+                        _smoothRgb[i+c] += (targetRgb[i+c] - _smoothRgb[i+c]) * (cut ? 1.0 : alpha);
+                }
             }
 
             if (_lastSentRgb == null || _lastSentRgb.Length != zones * 3)
@@ -414,7 +443,7 @@ namespace Service
 
             // Une seule commande par cycle, unitaire ou groupee: 4 cmd/s maximum.
             var item = SelectZone(candidates);
-            var members = groups[item.zoneIndex];
+            var members = Turbo && !_groupFallback ? MatchingZones(item, candidates) : groups[item.zoneIndex];
             SendZoneDps61(members, item.r, item.g, item.b, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
             // Cache de transmission (pas un ACK). En cas de rejet, tout est invalide.
             foreach (int z in members)
@@ -447,6 +476,19 @@ namespace Service
                 if (older ? c.age > best.age : c.delta > best.delta) best = c;
             }
             return best;
+        }
+
+        // Combine only identical RGB, never average different zones. Membership comes
+        // from the latest captured frame, and the original precise mapping is unchanged.
+        internal static int[] MatchingZones(
+            (int zoneIndex, int delta, byte r, byte g, byte b, int age) item,
+            List<(int zoneIndex, int delta, byte r, byte g, byte b, int age)> candidates)
+        {
+            var members = new List<int> { item.zoneIndex };
+            foreach (var c in candidates)
+                if (c.zoneIndex != item.zoneIndex && c.r == item.r && c.g == item.g && c.b == item.b)
+                    members.Add(c.zoneIndex);
+            return members.ToArray();
         }
 
         private void SendCalibrationPattern()
@@ -564,13 +606,8 @@ namespace Service
         private void DrainIncoming(Socket sock, byte[] key)
         {
             if (sock == null || key == null) return;
-            while (sock.Poll(0, SelectMode.SelectRead))
+            while (true)
             {
-                if (_rxLen >= _rxBuf.Length) _rxLen = 0;
-                int n = sock.Receive(_rxBuf, _rxLen, _rxBuf.Length - _rxLen, SocketFlags.None);
-                if (n <= 0) throw new SocketException((int)SocketError.ConnectionReset);
-                _rxLen += n;
-
                 while (Tuya35Protocol.TryDecodeFrameV35(_rxBuf, ref _rxLen, key, out var pkt, out int err, out string detail))
                 {
                     if (err == Tuya35Protocol.ErrPayload)
@@ -593,6 +630,11 @@ namespace Service
                         ThrottleOnProtocolError(904, Invariant($"Code retour boitier non nul ({rc})."));
                     }
                 }
+                if (!sock.Poll(0, SelectMode.SelectRead)) break;
+                if (_rxLen >= _rxBuf.Length) _rxLen = 0;
+                int n = sock.Receive(_rxBuf, _rxLen, _rxBuf.Length - _rxLen, SocketFlags.None);
+                if (n <= 0) throw new SocketException((int)SocketError.ConnectionReset);
+                _rxLen += n;
             }
         }
 
