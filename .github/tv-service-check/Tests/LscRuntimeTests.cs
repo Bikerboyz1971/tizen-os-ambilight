@@ -123,6 +123,10 @@ namespace Service
             }
             listener.Stop();
             LscGroupedRuntimeTest();
+            LscResetRecoveryTest(5);
+            LscResetRecoveryTest(6);
+            LscAuthCooldownTest();
+            LscHandoverTest();
         }
 
         private static void LscGroupedRuntimeTest()
@@ -160,6 +164,173 @@ namespace Service
                 while (!server.IsCompleted && Environment.TickCount64 < end)
                 { output.Offer(SolidEdge(255,0,0)); Thread.Sleep(25); }
                 Check(server.Status == TaskStatus.RanToCompletion, "LSC grouped loopback pacing / no ACK / explicit reject -> singleton");
+                if (server.IsFaulted) Console.WriteLine(server.Exception?.GetBaseException().Message);
+            }
+            listener.Stop();
+        }
+
+        private static JsonDocument LscRuntimeStatus(LscTuyaOutput output)
+        {
+            using var ms = new MemoryStream();
+            using (var writer = new Utf8JsonWriter(ms)) output.WriteStatus(writer);
+            return JsonDocument.Parse(ms.ToArray());
+        }
+
+        // Recreate the 905 ConnectionReset observed on the TV. On both grouped
+        // modes, the next successful sessions must use the original singleton format.
+        private static void LscResetRecoveryTest(int mode)
+        {
+            var key = Encoding.ASCII.GetBytes("0123456789abcdef");
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            int stage = 0;
+            using var release = new ManualResetEventSlim(false);
+            var server = Task.Run(() =>
+            {
+                for (int attempt = 0; attempt < 4; attempt++)
+                {
+                    using var client = listener.AcceptTcpClient();
+                    client.ReceiveTimeout = 8000;
+                    var stream = client.GetStream();
+                    var session = LscMockHandshake(stream, key);
+                    var p = LscMockReadDps(stream, session);
+                    int hue = BinaryPrimitives.ReadUInt16BigEndian(p.bytes.AsSpan(5,2));
+                    if (attempt == 0 ? p.bytes.Length <= 13 : p.bytes.Length != 13 || p.bytes[11] != 129)
+                        throw new IOException("unexpected group format after TCP reset");
+                    if (hue != (attempt == 0 ? 0 : attempt == 1 ? 120 : 240))
+                        throw new IOException("old color replayed after reset");
+                    Volatile.Write(ref stage, attempt + 1);
+                    if (attempt < 3)
+                        client.Client.LingerState = new LingerOption(true, 0);
+                    else
+                        release.Wait(5000);
+                }
+            });
+            var settings = new LscTuyaSettings { Enabled = true, Host = "127.0.0.1", Port = port,
+                DeviceId = "synthetic", LocalKey = "0123456789abcdef", Segments = 20, SmoothingMs = 0, MaxFps = mode };
+            using (var output = new LscTuyaOutput(settings, (_,_) => {}))
+            {
+                output.Start();
+                long end = Environment.TickCount64 + 32000;
+                while (Volatile.Read(ref stage) < 4 && !server.IsCompleted && Environment.TickCount64 < end)
+                {
+                    int n = Volatile.Read(ref stage);
+                    output.Offer(n == 0 ? SolidEdge(255,0,0) : n == 1 ? SolidEdge(0,255,0) : SolidEdge(0,0,255));
+                    Thread.Sleep(25);
+                }
+                using (var doc = LscRuntimeStatus(output))
+                {
+                    var r = doc.RootElement;
+                    Check(Volatile.Read(ref stage) == 4 && r.GetProperty("sessions").GetInt64() == 4
+                        && r.GetProperty("err905").GetInt32() >= 3 && r.GetProperty("preciseFallback").GetBoolean()
+                        && r.GetProperty("lastDisconnect").ValueKind == JsonValueKind.String
+                        && r.GetProperty("sessionReady").GetBoolean(),
+                        $"LSC mode {mode}: three resets -> precise + latest color + retained diagnostics");
+                }
+                // Connection test is observational: it cannot tear down the healthy session.
+                output.TriggerTestConnection();
+                Thread.Sleep(400);
+                using (var doc = LscRuntimeStatus(output))
+                    Check(doc.RootElement.GetProperty("sessions").GetInt64() == 4 &&
+                        doc.RootElement.GetProperty("sessionReady").GetBoolean(), "LSC healthy connection test does not restart TCP");
+                release.Set();
+                if (server.IsFaulted) Console.WriteLine(server.Exception?.GetBaseException().Message);
+            }
+            listener.Stop();
+        }
+
+        private static void LscAuthCooldownTest()
+        {
+            var key = Encoding.ASCII.GetBytes("0123456789abcdef");
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            var server = Task.Run(() =>
+            {
+                for (int attempt = 0; attempt < 3; attempt++)
+                {
+                    using var client = listener.AcceptTcpClient();
+                    client.ReceiveTimeout = 8000;
+                    var stream = client.GetStream();
+                    var session = LscMockHandshake(stream, key);
+                    var p = LscMockReadDps(stream, session);
+                    if (attempt == 0 ? p.bytes.Length <= 13 : p.bytes.Length != 13)
+                        throw new IOException("expected immediate precise fallback after 914");
+                    var invalid = Tuya35Protocol.EncodeFrameV35(session, p.seq, Tuya35Protocol.CmdControlNew, new byte[4]);
+                    invalid[invalid.Length - 5] ^= 0x80; // corrupt tag, not the TCP frame boundaries
+                    stream.Write(invalid, 0, invalid.Length);
+                    // Read until the client closes; it may already have queued a control.
+                    while (stream.ReadByte() != -1) { }
+                }
+            });
+            var settings = new LscTuyaSettings { Enabled = true, Host = "127.0.0.1", Port = port,
+                DeviceId = "synthetic", LocalKey = "0123456789abcdef", Segments = 20, SmoothingMs = 0, MaxFps = 5 };
+            using (var output = new LscTuyaOutput(settings, (_,_) => {}))
+            {
+                output.Start();
+                long end = Environment.TickCount64 + 24000;
+                bool paused = false;
+                while (!server.IsFaulted && Environment.TickCount64 < end)
+                {
+                    output.Offer(SolidEdge(0,255,0));
+                    using var doc = LscRuntimeStatus(output);
+                    var r = doc.RootElement;
+                    paused = r.GetProperty("err914").GetInt32() == 3 && r.GetProperty("retryInSeconds").GetInt64() >= 55
+                        && r.GetProperty("preciseFallback").GetBoolean();
+                    if (paused) break;
+                    Thread.Sleep(25);
+                }
+                Check(paused, "LSC repeated 914 over three brief negotiated sessions -> auth cooldown");
+                output.TriggerTestConnection();
+                Thread.Sleep(400);
+                using (var doc = LscRuntimeStatus(output))
+                    Check(doc.RootElement.GetProperty("retryInSeconds").GetInt64() >= 54, "LSC manual test respects auth cooldown");
+                if (server.IsFaulted) Console.WriteLine(server.Exception?.GetBaseException().Message);
+            }
+            listener.Stop();
+        }
+
+        private static void LscHandoverTest()
+        {
+            var key = Encoding.ASCII.GetBytes("0123456789abcdef");
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            int stage = 0;
+            var server = Task.Run(() =>
+            {
+                using (var first = listener.AcceptTcpClient())
+                {
+                    first.ReceiveTimeout = 7000;
+                    LscMockRead(first.GetStream(), key);
+                    Volatile.Write(ref stage, 1);
+                    if (first.GetStream().ReadByte() != -1) throw new IOException("old socket still active");
+                    long closedAt = Environment.TickCount64;
+                    using var next = listener.AcceptTcpClient();
+                    next.ReceiveTimeout = 7000;
+                    if (Environment.TickCount64 - closedAt < 700) throw new IOException("no handover quiet period");
+                    var session = LscMockHandshake(next.GetStream(), key);
+                    if (LscMockReadDps(next.GetStream(), session).bytes.Length <= 13)
+                        throw new IOException("replacement lost selected mode");
+                }
+            });
+            var oldSettings = new LscTuyaSettings { Enabled = true, Host = "127.0.0.1", Port = port,
+                DeviceId = "synthetic", LocalKey = "0123456789abcdef", Segments = 20, MaxFps = 2 };
+            var settings = new LscTuyaSettings { Enabled = true, Host = "127.0.0.1", Port = port,
+                DeviceId = "synthetic", LocalKey = "0123456789abcdef", Segments = 20, MaxFps = 5 };
+            using (var old = new LscTuyaOutput(oldSettings, (_,_) => {}))
+            using (var next = new LscTuyaOutput(settings, (_,_) => {}))
+            {
+                old.Start();
+                bool started = SpinWait.SpinUntil(() => Volatile.Read(ref stage) == 1, 6000);
+                Check(started, "LSC old worker reached negotiation");
+                old.RequestStop();
+                next.Start();
+                long end = Environment.TickCount64 + 10000;
+                while (!server.IsCompleted && Environment.TickCount64 < end)
+                { next.Offer(SolidEdge(0,255,0)); Thread.Sleep(25); }
+                Check(server.Status == TaskStatus.RanToCompletion, "LSC mode change closes old transport before replacement");
                 if (server.IsFaulted) Console.WriteLine(server.Exception?.GetBaseException().Message);
             }
             listener.Stop();

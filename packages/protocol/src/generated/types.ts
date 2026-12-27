@@ -1442,6 +1442,32 @@ export interface LscTuyaOutputEnabled {
    */
   err914: number
   lastError: string | null
+  /**
+   * @minimum 0
+   */
+  sessions?: number
+  /**
+   * @minimum 0
+   */
+  sessionSeconds?: number
+  /**
+   * @minimum 0
+   */
+  longestSessionSeconds?: number
+  /**
+   * @minimum 0
+   */
+  retryInSeconds?: number
+  /**
+   * @minimum 0
+   */
+  controlIntervalMs?: number
+  /**
+   * @minimum 0
+   */
+  staleFrames?: number
+  preciseFallback?: boolean
+  lastDisconnect?: string | null
 }
 
 export type LscTuyaOutputStatus = OutputDisabled | LscTuyaOutputEnabled

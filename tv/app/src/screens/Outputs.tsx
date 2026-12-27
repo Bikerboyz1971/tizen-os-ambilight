@@ -323,7 +323,7 @@ export function Outputs(p: ScreenProps) {
         ? `Negociation de session 3.5… (${lscActive.endpoint})`
         : `Hors ligne (${lscActive.endpoint})`;
   const lscDiag = lscActive
-    ? `Trames envoyees : ${lscActive.framesSent} · Commandes DPS 61 : ${lscActive.commandsSent} · Ignorees : ${lscActive.framesDropped} · Erreurs 904/905/914 : ${lscActive.err904} / ${lscActive.err905} / ${lscActive.err914}${lscActive.lastError ? ` · ${lscActive.lastError}` : ''}`
+    ? `DPS 61 : ${lscActive.commandsSent} · Erreurs 904/905/914 : ${lscActive.err904}/${lscActive.err905}/${lscActive.err914} · Sessions : ${lscActive.sessions ?? '—'} · Duree : ${Math.floor((lscActive.sessionSeconds ?? 0) / 60)} min ${(lscActive.sessionSeconds ?? 0) % 60}s · Record : ${Math.floor((lscActive.longestSessionSeconds ?? 0) / 60)} min${lscActive.preciseFallback ? ' · Repli Precis actif' : ''}${!lscActive.sessionReady && lscActive.retryInSeconds ? ` · Reprise dans ${lscActive.retryInSeconds}s` : ''}${lscActive.lastDisconnect ? ` · Derniere coupure : ${lscActive.lastDisconnect}` : lscActive.lastError ? ` · ${lscActive.lastError}` : ''}`
     : 'Saisissez IP, Device ID et Cle locale (stockee uniquement dans le repertoire prive de la TV).';
 
   const esp = status?.esp32;

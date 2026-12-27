@@ -648,6 +648,39 @@
             "string",
             "null"
           ]
+        },
+        "sessions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sessionSeconds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "longestSessionSeconds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "retryInSeconds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "controlIntervalMs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "staleFrames": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "preciseFallback": {
+          "type": "boolean"
+        },
+        "lastDisconnect": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
     },

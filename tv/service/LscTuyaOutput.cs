@@ -22,6 +22,12 @@ namespace Service
         private const int SendTimeoutMs = 2000;
         private const int HandshakeTimeoutMs = 3000;
         private const int HeartbeatIntervalMs = 9000;
+        private const int HandoverQuietMs = 1000;
+        private const int AuthStableMs = 30000;
+        private const int MaxFrameAgeMs = 2000;
+        // A replaced worker must finish closing its connection before a new worker negotiates.
+        private static readonly SemaphoreSlim SessionOwner = new SemaphoreSlim(1, 1);
+        private static long _lastOwnerReleaseAt;
         private const int MaxBackoffMs = 15000;
         private const int KeyLockoutMs = 60000; // pause de securite apres 3 erreurs 914 consecutives
         private const int SafeControlIntervalMs = 250; // jamais plus de 4 commandes TCP/s
@@ -39,7 +45,17 @@ namespace Service
         private byte[] _rxBuf = new byte[8192];
         private int _rxLen;
 
-        private EdgeFrame _pendingFrame;
+        private sealed class CapturedFrame
+        {
+            public readonly EdgeFrame Frame;
+            public readonly long At;
+            public CapturedFrame(EdgeFrame frame, long at) { Frame = frame; At = at; }
+        }
+        private CapturedFrame _pendingFrame;
+        private long _staleFrames;
+        private long _sessions;
+        private long _longestSessionMs;
+        private volatile string _lastDisconnect;
         private int _pendingTestConn;
         private long _testColorsUntilTicks;
 
@@ -106,7 +122,7 @@ namespace Service
             if (!_settings.AutoActivate)
                 return;
 
-            var overwritten = Interlocked.Exchange(ref _pendingFrame, frame);
+            var overwritten = Interlocked.Exchange(ref _pendingFrame, new CapturedFrame(frame, Environment.TickCount64));
             if (overwritten != null)
                 Interlocked.Increment(ref _framesDropped);
             Signal();
@@ -115,15 +131,12 @@ namespace Service
         public void TriggerTestConnection()
         {
             Interlocked.Exchange(ref _pendingTestConn, 1);
-            Interlocked.Exchange(ref _nextConnectTicks, 0);
-            Volatile.Write(ref _consecutive914, 0);
             Signal();
         }
 
         public void TriggerTestColors()
         {
             Interlocked.Exchange(ref _testColorsUntilTicks, Environment.TickCount64 + 6000);
-            Interlocked.Exchange(ref _nextConnectTicks, 0);
             Signal();
         }
 
@@ -142,6 +155,17 @@ namespace Service
             w.WriteNumber("err904", Volatile.Read(ref _err904));
             w.WriteNumber("err905", Volatile.Read(ref _err905));
             w.WriteNumber("err914", Volatile.Read(ref _err914));
+            long now = Environment.TickCount64;
+            long sessionAt = Interlocked.Read(ref _sessionReadyAt);
+            long currentMs = _sessionReady && sessionAt != 0 ? Math.Max(0, now - sessionAt) : 0;
+            w.WriteNumber("sessions", Interlocked.Read(ref _sessions));
+            w.WriteNumber("sessionSeconds", currentMs / 1000);
+            w.WriteNumber("longestSessionSeconds", Math.Max(currentMs, Interlocked.Read(ref _longestSessionMs)) / 1000);
+            w.WriteNumber("retryInSeconds", _sessionReady ? 0 : (Math.Max(0, Interlocked.Read(ref _nextConnectTicks) - now) + 999) / 1000);
+            w.WriteNumber("controlIntervalMs", Volatile.Read(ref _dynamicMinIntervalMs));
+            w.WriteNumber("staleFrames", Interlocked.Read(ref _staleFrames));
+            w.WriteBoolean("preciseFallback", _groupFallback);
+            w.WriteString("lastDisconnect", _lastDisconnect);
             w.WriteString("lastError", _groupFallback ? "Repli Precise (commande groupee ou connexion en erreur). " + (_lastError ?? "") : _lastError);
             w.WriteEndObject();
         }
@@ -149,26 +173,47 @@ namespace Service
         private void WorkerLoop()
         {
             var token = _cts.Token;
+            bool ownsSession = false;
+            try
+            {
+                SessionOwner.Wait(token);
+                ownsSession = true;
+                long quiet = HandoverQuietMs - (Environment.TickCount64 - Interlocked.Read(ref _lastOwnerReleaseAt));
+                if (quiet > 0) token.WaitHandle.WaitOne((int)quiet);
+                token.ThrowIfCancellationRequested();
+                RunSessionLoop(token);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+            finally
+            {
+                CloseSocket();
+                if (ownsSession)
+                {
+                    Interlocked.Exchange(ref _lastOwnerReleaseAt, Environment.TickCount64);
+                    SessionOwner.Release();
+                }
+            }
+        }
+
+        private void RunSessionLoop(CancellationToken token)
+        {
             var waits = new WaitHandle[] { _wake, token.WaitHandle };
             long lastHeartbeatAt = 0;
             long lastCycleAt = 0;
+            bool probePending = false;
 
             while (!token.IsCancellationRequested)
             {
                 try
                 {
                     bool testRequested = Interlocked.Exchange(ref _pendingTestConn, 0) == 1;
-                    if (testRequested)
-                    {
-                        CloseSocket();
-                        _backoffMs = 1000;
-                        _dynamicMinIntervalMs = TargetIntervalMs;
-                        _stableCommands = 0;
-                    }
+                    // A healthy session already has its original periodic heartbeat.
+                    // An offline check waits for the scheduled retry; no bypass of cooldown.
+                    probePending |= testRequested && !_sessionReady;
 
                     if (_socket == null || !_sessionReady)
                     {
-                        if (!_settings.AutoActivate && !testRequested && Interlocked.Read(ref _testColorsUntilTicks) <= Environment.TickCount64)
+                        if (!_settings.AutoActivate && !probePending && Interlocked.Read(ref _testColorsUntilTicks) <= Environment.TickCount64)
                         {
                             WaitHandle.WaitAny(waits, 250);
                             continue;
@@ -179,6 +224,7 @@ namespace Service
                             WaitHandle.WaitAny(waits, (int)Math.Min(waitMs, 1000));
                             continue;
                         }
+                        probePending = false;
                         ConnectAndNegotiate();
                         lastHeartbeatAt = Environment.TickCount64;
                         lastCycleAt = 0;
@@ -193,6 +239,9 @@ namespace Service
 
                     long now = Environment.TickCount64;
                     if (now - _sessionReadyAt >= 10000) _backoffMs = 1000;
+                    // Completing the handshake alone is not proof of a stable session.
+                    // Preserve the original 5/60s auth cooldown across immediate reconnect failures.
+                    if (now - _sessionReadyAt >= AuthStableMs) Volatile.Write(ref _consecutive914, 0);
                     if (now - lastHeartbeatAt >= HeartbeatIntervalMs)
                     {
                         SendFrame(_sessionKey, Tuya35Protocol.CmdHeartbeat, ReadOnlySpan<byte>.Empty);
@@ -215,11 +264,24 @@ namespace Service
                     if (!_settings.AutoActivate) continue;
                     long elapsed = now - lastCycleAt;
                     if (now - _lastControlAt < _dynamicMinIntervalMs) continue;
-                    var frame = Interlocked.Exchange(ref _pendingFrame, null);
-                    if (frame == null) continue;
+                    var captured = Interlocked.Exchange(ref _pendingFrame, null);
+                    if (captured == null) continue;
+                    if (now - captured.At > MaxFrameAgeMs)
+                    {
+                        Interlocked.Increment(ref _staleFrames);
+                        continue;
+                    }
 
                     EnsurePower();
-                    ProcessAndSendFrame(frame, lastCycleAt == 0 ? 140 : (int)Math.Min(elapsed, 1000));
+                    // Power-up may have waited for pacing. Prefer the latest capture, not a queued old one.
+                    var latest = Interlocked.Exchange(ref _pendingFrame, null);
+                    if (latest != null) captured = latest;
+                    if (Environment.TickCount64 - captured.At > MaxFrameAgeMs)
+                    {
+                        Interlocked.Increment(ref _staleFrames);
+                        continue;
+                    }
+                    ProcessAndSendFrame(captured.Frame, lastCycleAt == 0 ? 140 : (int)Math.Min(elapsed, 1000));
                     lastCycleAt = Environment.TickCount64;
                 }
                 catch (SocketException sex)
@@ -260,6 +322,11 @@ namespace Service
                 if (!connectTask.Wait(ConnectTimeoutMs))
                     throw new TimeoutException(Invariant($"Connexion TCP vers {Endpoint} > {ConnectTimeoutMs} ms"));
             }
+            catch (AggregateException ex) when (ex.InnerException is SocketException)
+            {
+                sock.Dispose();
+                throw ex.InnerException;
+            }
             catch
             {
                 sock.Dispose();
@@ -291,6 +358,8 @@ namespace Service
                 }
                 if (errCode == Tuya35Protocol.ErrPayload)
                     Interlocked.Increment(ref _err904);
+                if (errCode == Tuya35Protocol.ErrOffline)
+                    throw new TimeoutException(errMsg ?? "Negociation TCP interrompue.");
                 throw new InvalidOperationException(errMsg ?? "Pas de reponse 0x04 lors de la negociation Tuya 3.5 (904).");
             }
 
@@ -316,9 +385,9 @@ namespace Service
 
             // Derivation de la cle de session AES-128-GCM
             _sessionKey = Tuya35Crypto.DeriveSessionKeyV35(_localKeyBytes, clientNonce, deviceNonce);
+            Interlocked.Exchange(ref _sessionReadyAt, Environment.TickCount64);
+            Interlocked.Increment(ref _sessions);
             _sessionReady = true;
-            _sessionReadyAt = Environment.TickCount64;
-            Volatile.Write(ref _consecutive914, 0);
             _stableCommands = 0;
             _lastSentRgb = null;
             _smoothRgb = null;
@@ -344,6 +413,7 @@ namespace Service
             CloseSocket();
             Interlocked.Increment(ref _sendErrors);
             _lastError = message;
+            _lastDisconnect = message;
             int c = Interlocked.Increment(ref _consecutive914);
             int delay = c >= 3 ? KeyLockoutMs : 5000;
             Interlocked.Exchange(ref _nextConnectTicks, Environment.TickCount64 + delay);
@@ -547,6 +617,7 @@ namespace Service
                     return pkt;
 
                 if (_rxLen >= _rxBuf.Length) _rxLen = 0;
+                sock.ReceiveTimeout = (int)Math.Max(1, deadline - Environment.TickCount64);
                 int n = sock.Receive(_rxBuf, _rxLen, _rxBuf.Length - _rxLen, SocketFlags.None);
                 if (n <= 0)
                 {
@@ -696,6 +767,7 @@ namespace Service
             _dynamicMinIntervalMs = Math.Min(2000, Math.Max(500, _dynamicMinIntervalMs * 2));
             Interlocked.Increment(ref _sendErrors);
             _lastError = reason;
+            _lastDisconnect = reason;
             int wait = _backoffMs;
             Interlocked.Exchange(ref _nextConnectTicks, Environment.TickCount64 + wait);
             _backoffMs = Math.Min(_backoffMs * 2, MaxBackoffMs);
@@ -706,6 +778,9 @@ namespace Service
         {
             _connected = false;
             _sessionReady = false;
+            long start = Interlocked.Exchange(ref _sessionReadyAt, 0);
+            if (start != 0)
+                Interlocked.Exchange(ref _longestSessionMs, Math.Max(Interlocked.Read(ref _longestSessionMs), Environment.TickCount64 - start));
             _sessionKey = null;
             var sock = Interlocked.Exchange(ref _socket, null);
             if (sock == null) return;
