@@ -23,11 +23,43 @@ namespace Service
         private const int HandshakeTimeoutMs = 3000;
         private const int HeartbeatIntervalMs = 9000;
         private const int HandoverQuietMs = 1000;
+        private const int LateFinishWindowMs = 2000;
         private const int AuthStableMs = 30000;
         private const int MaxFrameAgeMs = 2000;
         // A replaced worker must finish closing its connection before a new worker negotiates.
         private static readonly SemaphoreSlim SessionOwner = new SemaphoreSlim(1, 1);
         private static long _lastOwnerReleaseAt;
+        // Only mutated by the worker holding SessionOwner. Keep the first evidence
+        // and existing retry deadlines across settings changes within this service.
+        private sealed class EndpointHistory
+        {
+            public string FirstFault;
+            public string FirstBreak;
+            public string LastDisconnect;
+            public long RetryAt;
+            public int BackoffMs = 1000;
+            public int Consecutive914;
+            public long Attempts;
+        }
+        private static readonly Dictionary<string, EndpointHistory> Histories =
+            new Dictionary<string, EndpointHistory>(StringComparer.Ordinal);
+        private EndpointHistory _history;
+        private volatile string _firstFault;
+        private volatile string _firstBreak;
+        private long _attempts;
+        private uint _finishSeq;
+        private bool _lateFinishSeen;
+        private int _lateFinishAcks;
+        private string _stage = "idle";
+        private string _lastTx = "none";
+        private string _lastRx = "none";
+        private long _lastTxAt;
+        private long _lastRxAt;
+        private int _sessionDps;
+        private int _sessionGrouped;
+        private int _sessionHeartbeatTx;
+        private int _sessionHeartbeatRx;
+        private int _sessionRx;
         private const int MaxBackoffMs = 15000;
         private const int KeyLockoutMs = 60000; // pause de securite apres 3 erreurs 914 consecutives
         private const int SafeControlIntervalMs = 250; // jamais plus de 4 commandes TCP/s
@@ -166,6 +198,10 @@ namespace Service
             w.WriteNumber("staleFrames", Interlocked.Read(ref _staleFrames));
             w.WriteBoolean("preciseFallback", _groupFallback);
             w.WriteString("lastDisconnect", _lastDisconnect);
+            w.WriteString("firstFault", _firstFault);
+            w.WriteString("firstBreak", _firstBreak);
+            w.WriteNumber("connectionAttempts", Interlocked.Read(ref _attempts));
+            w.WriteNumber("lateFinishAcks", Volatile.Read(ref _lateFinishAcks));
             w.WriteString("lastError", _groupFallback ? "Repli Precise (commande groupee ou connexion en erreur). " + (_lastError ?? "") : _lastError);
             w.WriteEndObject();
         }
@@ -181,6 +217,18 @@ namespace Service
                 long quiet = HandoverQuietMs - (Environment.TickCount64 - Interlocked.Read(ref _lastOwnerReleaseAt));
                 if (quiet > 0) token.WaitHandle.WaitOne((int)quiet);
                 token.ThrowIfCancellationRequested();
+                if (!Histories.TryGetValue(Endpoint, out _history))
+                {
+                    _history = new EndpointHistory();
+                    Histories.Add(Endpoint, _history);
+                }
+                _firstFault = _history.FirstFault;
+                _firstBreak = _history.FirstBreak;
+                _lastDisconnect = _history.LastDisconnect;
+                Interlocked.Exchange(ref _attempts, _history.Attempts);
+                Interlocked.Exchange(ref _nextConnectTicks, _history.RetryAt);
+                _backoffMs = _history.BackoffMs;
+                _consecutive914 = _history.Consecutive914;
                 RunSessionLoop(token);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { }
@@ -238,13 +286,22 @@ namespace Service
                     if (!_sessionReady) continue;
 
                     long now = Environment.TickCount64;
-                    if (now - _sessionReadyAt >= 10000) _backoffMs = 1000;
+                    if (now - _sessionReadyAt >= 10000)
+                    {
+                        _backoffMs = 1000;
+                        _history.BackoffMs = 1000;
+                    }
                     // Completing the handshake alone is not proof of a stable session.
                     // Preserve the original 5/60s auth cooldown across immediate reconnect failures.
-                    if (now - _sessionReadyAt >= AuthStableMs) Volatile.Write(ref _consecutive914, 0);
+                    if (now - _sessionReadyAt >= AuthStableMs)
+                    {
+                        Volatile.Write(ref _consecutive914, 0);
+                        _history.Consecutive914 = 0;
+                    }
                     if (now - lastHeartbeatAt >= HeartbeatIntervalMs)
                     {
-                        SendFrame(_sessionKey, Tuya35Protocol.CmdHeartbeat, ReadOnlySpan<byte>.Empty);
+                        SendFrame(_sessionKey, Tuya35Protocol.CmdHeartbeat, ReadOnlySpan<byte>.Empty, "HB");
+                        _sessionHeartbeatTx++;
                         lastHeartbeatAt = now;
                     }
 
@@ -307,6 +364,14 @@ namespace Service
 
         private void ConnectAndNegotiate()
         {
+            _sessionDps = _sessionGrouped = _sessionHeartbeatTx = _sessionHeartbeatRx = _sessionRx = 0;
+            _lastTx = _lastRx = "none";
+            _lastTxAt = _lastRxAt = 0;
+            _rxLen = 0;
+            _seq = 0;
+            _lateFinishSeen = false;
+            _stage = "TCP connect";
+            Interlocked.Exchange(ref _attempts, ++_history.Attempts);
             _localKeyBytes = Tuya35Crypto.ParseLocalKey(_settings.LocalKey);
 
             var sock = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
@@ -316,25 +381,19 @@ namespace Service
                 ReceiveTimeout = HandshakeTimeoutMs
             };
 
+            Interlocked.Exchange(ref _socket, sock);
             try
             {
+                _cts.Token.ThrowIfCancellationRequested();
                 var connectTask = sock.ConnectAsync(_settings.Host, _settings.Port);
-                if (!connectTask.Wait(ConnectTimeoutMs))
+                if (!connectTask.Wait(ConnectTimeoutMs, _cts.Token))
                     throw new TimeoutException(Invariant($"Connexion TCP vers {Endpoint} > {ConnectTimeoutMs} ms"));
+                _cts.Token.ThrowIfCancellationRequested();
             }
             catch (AggregateException ex) when (ex.InnerException is SocketException)
             {
-                sock.Dispose();
-                throw ex.InnerException;
+                throw (SocketException)ex.InnerException;
             }
-            catch
-            {
-                sock.Dispose();
-                throw;
-            }
-
-            if (_cts.IsCancellationRequested) { sock.Dispose(); return; }
-            _socket = sock;
             _powered = false;
             _connected = true;
             _sessionReady = false;
@@ -347,6 +406,7 @@ namespace Service
             SendFrame(_localKeyBytes, Tuya35Protocol.CmdSessKeyNegStart, clientNonce);
 
             // Etape 2 : SESS_KEY_NEG_RESP (0x04) <- deviceNonce(16) || HMAC-SHA256(localKey, clientNonce)(32)
+            _stage = "RX handshake 0x04";
             var resp = WaitHandshakePacket(sock, _localKeyBytes, HandshakeTimeoutMs, out int errCode, out string errMsg);
             if (resp == null)
             {
@@ -356,17 +416,18 @@ namespace Service
                     Handle914Lockout(errMsg ?? "Cle locale rejetee par le boitier (914).");
                     return;
                 }
-                if (errCode == Tuya35Protocol.ErrPayload)
-                    Interlocked.Increment(ref _err904);
                 if (errCode == Tuya35Protocol.ErrOffline)
                     throw new TimeoutException(errMsg ?? "Negociation TCP interrompue.");
-                throw new InvalidOperationException(errMsg ?? "Pas de reponse 0x04 lors de la negociation Tuya 3.5 (904).");
+                Interlocked.Increment(ref _err904);
+                FailAndBackoff(904, errMsg ?? "Pas de reponse 0x04 lors de la negociation Tuya 3.5 (904).");
+                return;
             }
 
             if (resp.Command != Tuya35Protocol.CmdSessKeyNegResp || resp.Plaintext.Length != 48 || (resp.ReturnCode.HasValue && resp.ReturnCode.Value != 0))
             {
                 Interlocked.Increment(ref _err904);
-                throw new InvalidOperationException(Invariant($"Reponse handshake inattendue cmd=0x{resp.Command:X2} len={resp.Plaintext.Length} (904)."));
+                FailAndBackoff(904, Invariant($"Reponse handshake inattendue cmd=0x{resp.Command:X2} len={resp.Plaintext.Length} (904)."));
+                return;
             }
 
             ReadOnlySpan<byte> deviceNonce = resp.Plaintext.AsSpan(0, 16);
@@ -382,9 +443,11 @@ namespace Service
             // Etape 3 : SESS_KEY_NEG_FINISH (0x05) -> HMAC-SHA256(localKey, deviceNonce)(32)
             byte[] finishHmac = Tuya35Crypto.HmacSha256(_localKeyBytes, deviceNonce);
             SendFrame(_localKeyBytes, Tuya35Protocol.CmdSessKeyNegFinish, finishHmac);
+            _finishSeq = _seq;
 
             // Derivation de la cle de session AES-128-GCM
             _sessionKey = Tuya35Crypto.DeriveSessionKeyV35(_localKeyBytes, clientNonce, deviceNonce);
+            _cts.Token.ThrowIfCancellationRequested();
             Interlocked.Exchange(ref _sessionReadyAt, Environment.TickCount64);
             Interlocked.Increment(ref _sessions);
             _sessionReady = true;
@@ -402,21 +465,24 @@ namespace Service
             // Do not turn on the strip for a connection-only test.
             var initDps = new Dictionary<string, object> { [Tuya35Protocol.DpsPower] = true };
             byte[] initPlain = Tuya35Protocol.BuildControlNewPlaintext(initDps, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-            SendFrame(_sessionKey, Tuya35Protocol.CmdControlNew, initPlain);
+            SendFrame(_sessionKey, Tuya35Protocol.CmdControlNew, initPlain, "POWER");
 
             _powered = true;
         }
 
         private void Handle914Lockout(string message)
         {
+            RecordFault(914, message, true);
             DisableGroupedAfterError();
             CloseSocket();
             Interlocked.Increment(ref _sendErrors);
             _lastError = message;
             _lastDisconnect = message;
             int c = Interlocked.Increment(ref _consecutive914);
+            _history.Consecutive914 = c;
             int delay = c >= 3 ? KeyLockoutMs : 5000;
-            Interlocked.Exchange(ref _nextConnectTicks, Environment.TickCount64 + delay);
+            _history.RetryAt = Environment.TickCount64 + delay;
+            Interlocked.Exchange(ref _nextConnectTicks, _history.RetryAt);
             _log("LscTuyaAuthError", Invariant($"code=914 consecutive={c} retryMs={delay}"));
         }
 
@@ -538,7 +604,9 @@ namespace Service
                 string b64 = SegmentBase64(members, sideHues[side], 1000, valPermille);
                 var dps = new Dictionary<string, object> { [Tuya35Protocol.DpsSegmented] = b64 };
                 byte[] plain = Tuya35Protocol.BuildControlNewPlaintext(dps, nowUnix);
-                SendFrame(_sessionKey, Tuya35Protocol.CmdControlNew, plain);
+                SendFrame(_sessionKey, Tuya35Protocol.CmdControlNew, plain, Invariant($"CALx{members.Length}"));
+                _sessionDps++;
+                if (members.Length > 1) _sessionGrouped++;
                 Interlocked.Increment(ref _commandsSent);
                 int before = _err904;
                 DrainIncoming(_socket, _sessionKey);
@@ -560,7 +628,9 @@ namespace Service
                 [Tuya35Protocol.DpsSegmented] = b64
             };
             byte[] plain = Tuya35Protocol.BuildControlNewPlaintext(dps, unixTs);
-            SendFrame(_sessionKey, Tuya35Protocol.CmdControlNew, plain);
+            SendFrame(_sessionKey, Tuya35Protocol.CmdControlNew, plain, Invariant($"DPSx{members.Length}"));
+            _sessionDps++;
+            if (members.Length > 1) _sessionGrouped++;
             Interlocked.Increment(ref _commandsSent);
         }
 
@@ -583,8 +653,10 @@ namespace Service
             _log("LscTuyaFallback", "Grouped mode disabled after error; precise mode active.");
         }
 
-        private void SendFrame(byte[] key, uint cmd, ReadOnlySpan<byte> plaintext)
+        private void SendFrame(byte[] key, uint cmd, ReadOnlySpan<byte> plaintext, string traceLabel = null)
         {
+            string label = traceLabel ?? Invariant($"0x{cmd:X2}");
+            _stage = "TX " + label;
             if (cmd == Tuya35Protocol.CmdControlNew)
             {
                 long delay = _dynamicMinIntervalMs - (Environment.TickCount64 - _lastControlAt);
@@ -601,7 +673,9 @@ namespace Service
                 if (n <= 0) throw new SocketException((int)SocketError.ConnectionReset);
                 sent += n;
             }
-            if (cmd == Tuya35Protocol.CmdControlNew) _lastControlAt = Environment.TickCount64;
+            _lastTx = label;
+            _lastTxAt = Environment.TickCount64;
+            if (cmd == Tuya35Protocol.CmdControlNew) _lastControlAt = _lastTxAt;
         }
 
         private Tuya35Protocol.DecodedPacket WaitHandshakePacket(Socket sock, byte[] key, int timeoutMs, out int errCode, out string errDetail)
@@ -635,40 +709,69 @@ namespace Service
         private void DrainIncoming(Socket sock, byte[] key)
         {
             if (sock == null || key == null) return;
-            while (sock.Poll(0, SelectMode.SelectRead))
+            // Decode already-buffered complete messages before waiting for more
+            // socket bytes, including data coalesced with the 0x04 response.
+            // A bounded RX turn cannot starve the renderer.
+            for (int budget = 32; budget > 0; budget--)
             {
-                if (_rxLen >= _rxBuf.Length) _rxLen = 0;
-                int n = sock.Receive(_rxBuf, _rxLen, _rxBuf.Length - _rxLen, SocketFlags.None);
-                if (n <= 0) throw new SocketException((int)SocketError.ConnectionReset);
-                _rxLen += n;
-
-                while (Tuya35Protocol.TryDecodeFrameV35(_rxBuf, ref _rxLen, key, out var pkt, out int err, out string detail))
+                _cts.Token.ThrowIfCancellationRequested();
+                if (Tuya35Protocol.TryDecodeFrameV35(_rxBuf, ref _rxLen, key, out var pkt, out int err,
+                    out string detail, out var rejected, _localKeyBytes))
                 {
                     if (err == Tuya35Protocol.ErrPayload)
                     {
+                        _stage = "RX format";
                         Interlocked.Increment(ref _err904);
                         ThrottleOnProtocolError(904, detail);
                     }
                     else if (err == Tuya35Protocol.ErrKeyVer)
                     {
+                        // Only an authenticated, matching, first 0x05 success ACK
+                        // within the short negotiation window is benign. No invalid
+                        // ciphertext is accepted as application data.
+                        long now = Environment.TickCount64;
+                        if (!_lateFinishSeen && rejected?.LocalFinishAck == true &&
+                            rejected.Sequence == _finishSeq && now - _sessionReadyAt <= LateFinishWindowMs)
+                        {
+                            _lateFinishSeen = true;
+                            Interlocked.Increment(ref _lateFinishAcks);
+                            continue;
+                        }
+                        _stage = rejected == null ? "RX GCM" :
+                            Invariant($"RX GCM cmd?0x{rejected.Command:X2}");
                         Interlocked.Increment(ref _err914);
                         _dynamicMinIntervalMs = Math.Max(500, _dynamicMinIntervalMs);
                         _stableCommands = 0;
                         Handle914Lockout(detail ?? "Session Tuya 3.5 desynchronisee (914).");
-                        // Stop this iteration; do not send on the disposed socket.
                         return;
                     }
-                    else if (pkt?.ReturnCode is uint rc && rc != 0)
+                    else if (pkt != null)
                     {
-                        Interlocked.Increment(ref _err904);
-                        ThrottleOnProtocolError(904, Invariant($"Code retour boitier non nul ({rc})."));
+                        _sessionRx++;
+                        _lastRx = Invariant($"0x{pkt.Command:X2}");
+                        _lastRxAt = Environment.TickCount64;
+                        _stage = "RX " + _lastRx;
+                        if (pkt.Command == Tuya35Protocol.CmdHeartbeat) _sessionHeartbeatRx++;
+                        if (pkt.ReturnCode is uint rc && rc != 0)
+                        {
+                            Interlocked.Increment(ref _err904);
+                            ThrottleOnProtocolError(904, Invariant($"Code retour boitier non nul ({rc})."));
+                        }
                     }
+                    continue;
                 }
+                _stage = "RX TCP";
+                if (!sock.Poll(0, SelectMode.SelectRead)) break;
+                if (_rxLen >= _rxBuf.Length) _rxLen = 0;
+                int n = sock.Receive(_rxBuf, _rxLen, _rxBuf.Length - _rxLen, SocketFlags.None);
+                if (n <= 0) throw new SocketException((int)SocketError.ConnectionReset);
+                _rxLen += n;
             }
         }
 
         private void ThrottleOnProtocolError(int code, string detail)
         {
+            RecordFault(code, detail ?? "charge utile refusee", false);
             DisableGroupedAfterError();
             _dynamicMinIntervalMs = Math.Min(2000, Math.Max(500, _dynamicMinIntervalMs * 2));
             _stableCommands = 0;
@@ -759,8 +862,37 @@ namespace Service
             return (byte)(sum / count);
         }
 
+        private void RecordFault(int code, string reason, bool disconnect)
+        {
+            long now = Environment.TickCount64;
+            // Only metadata, never keys, nonce, decrypted data, IP or payload.
+            long seconds = _sessionReady ? Math.Max(0, now - _sessionReadyAt) / 1000 : 0;
+            string detail = reason ?? "erreur";
+            if (detail.Length > 100) detail = detail.Substring(0, 100);
+            // Do not export exception text containing host/config details in the first-fault report.
+            if (!_sessionReady) detail = "negociation/connexion";
+            string txAge = _lastTxAt == 0 ? "-" : Invariant($"{now - _lastTxAt}ms");
+            string rxAge = _lastRxAt == 0 ? "-" : Invariant($"{now - _lastRxAt}ms");
+            string snapshot = Invariant($"{code} {_stage} / {seconds}s / DPS {_sessionDps} (grp {_sessionGrouped}) / HB {_sessionHeartbeatTx}/{_sessionHeartbeatRx} / RX {_sessionRx} / TX {_lastTx} {txAge} / RX {_lastRx} {rxAge}");
+            if (_history.FirstFault == null)
+            {
+                _history.FirstFault = snapshot;
+                _firstFault = snapshot;
+            }
+            // Keep the first established-session break separate from the first error.
+            // A failed attempt at re-negotiation must not overwrite the original break.
+            if (disconnect && _sessionReady && _history.FirstBreak == null)
+            {
+                _history.FirstBreak = snapshot;
+                _firstBreak = snapshot;
+            }
+            if (disconnect) _history.LastDisconnect = reason;
+            _log("LscTuyaTrace", snapshot + " / " + detail);
+        }
+
         private void FailAndBackoff(int code, string reason)
         {
+            RecordFault(code, reason, true);
             DisableGroupedAfterError();
             CloseSocket();
             _stableCommands = 0;
@@ -769,8 +901,10 @@ namespace Service
             _lastError = reason;
             _lastDisconnect = reason;
             int wait = _backoffMs;
-            Interlocked.Exchange(ref _nextConnectTicks, Environment.TickCount64 + wait);
+            _history.RetryAt = Environment.TickCount64 + wait;
+            Interlocked.Exchange(ref _nextConnectTicks, _history.RetryAt);
             _backoffMs = Math.Min(_backoffMs * 2, MaxBackoffMs);
+            _history.BackoffMs = _backoffMs;
             _log("LscTuyaDisconnected", Invariant($"code={code} retryMs={wait}"));
         }
 

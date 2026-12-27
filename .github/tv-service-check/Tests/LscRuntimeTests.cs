@@ -127,6 +127,7 @@ namespace Service
             LscResetRecoveryTest(6);
             LscAuthCooldownTest();
             LscHandoverTest();
+            LscLateFinishAckTest();
         }
 
         private static void LscGroupedRuntimeTest()
@@ -225,6 +226,9 @@ namespace Service
                     Check(Volatile.Read(ref stage) == 4 && r.GetProperty("sessions").GetInt64() == 4
                         && r.GetProperty("err905").GetInt32() >= 3 && r.GetProperty("preciseFallback").GetBoolean()
                         && r.GetProperty("lastDisconnect").ValueKind == JsonValueKind.String
+                        && r.GetProperty("firstFault").GetString().StartsWith("905 ")
+                        && r.GetProperty("firstBreak").GetString() == r.GetProperty("firstFault").GetString()
+                        && r.GetProperty("connectionAttempts").GetInt64() == 4
                         && r.GetProperty("sessionReady").GetBoolean(),
                         $"LSC mode {mode}: three resets -> precise + latest color + retained diagnostics");
                 }
@@ -288,6 +292,20 @@ namespace Service
                     Check(doc.RootElement.GetProperty("retryInSeconds").GetInt64() >= 54, "LSC manual test respects auth cooldown");
                 if (server.IsFaulted) Console.WriteLine(server.Exception?.GetBaseException().Message);
             }
+            // The original cooldown and diagnostic evidence must survive a mode change.
+            using (var replacement = new LscTuyaOutput(settings, (_,_) => {}))
+            {
+                replacement.Start();
+                replacement.TriggerTestConnection();
+                Thread.Sleep(1500);
+                using var doc = LscRuntimeStatus(replacement);
+                var r = doc.RootElement;
+                Check(r.GetProperty("retryInSeconds").GetInt64() >= 50 &&
+                    r.GetProperty("firstFault").GetString().StartsWith("914 ") &&
+                    r.GetProperty("firstBreak").GetString().Contains("DPS"),
+                    "LSC existing auth cooldown and first break retained on driver replacement");
+                Check(!listener.Pending(), "LSC no duplicate negotiation during inherited cooldown");
+            }
             listener.Stop();
         }
 
@@ -336,7 +354,45 @@ namespace Service
             listener.Stop();
         }
 
-        private static byte[] LscMockHandshake(NetworkStream stream, byte[] key)
+        private static void LscLateFinishAckTest()
+        {
+            var key = Encoding.ASCII.GetBytes("0123456789abcdef");
+            var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            using var release = new ManualResetEventSlim(false);
+            int stage=0;
+            var server = Task.Run(() =>
+            {
+                using var c=listener.AcceptTcpClient(); c.ReceiveTimeout=7000;
+                var st=c.GetStream();
+                var session=LscMockHandshake(st,key,true);
+                var first=LscMockReadDps(st,session);
+                if(first.bytes.Length<=13)throw new IOException("unexpected group fallback after valid final ACK");
+                Volatile.Write(ref stage,1);
+                release.Wait(4000);
+            });
+            var settings = new LscTuyaSettings { Enabled=true, Host="127.0.0.1", Port=port,
+                DeviceId="synthetic", LocalKey="0123456789abcdef", Segments=20, MaxFps=5, SmoothingMs=0 };
+            using(var output=new LscTuyaOutput(settings,(_,_)=>{}))
+            {
+                output.Start();
+                long end=Environment.TickCount64+10000;
+                while(Volatile.Read(ref stage)==0 && !server.IsCompleted && Environment.TickCount64<end)
+                {output.Offer(SolidEdge(255,0,0));Thread.Sleep(25);}
+                using var doc=LscRuntimeStatus(output);
+                var r=doc.RootElement;
+                Check(Volatile.Read(ref stage)==1 && r.GetProperty("lateFinishAcks").GetInt32()==1 &&
+                    r.GetProperty("err914").GetInt32()==0 && r.GetProperty("sessions").GetInt64()==1 &&
+                    r.GetProperty("firstFault").ValueKind==JsonValueKind.Null &&
+                    !r.GetProperty("preciseFallback").GetBoolean(),
+                    "LSC authenticated matching delayed 0x05 ACK does not break session or mode");
+                release.Set();
+                if(server.IsFaulted)Console.WriteLine(server.Exception?.GetBaseException().Message);
+            }
+            listener.Stop();
+        }
+
+        private static byte[] LscMockHandshake(NetworkStream stream, byte[] key, bool lateFinishAck = false)
         {
             var first = LscMockRead(stream, key);
             if (first.Command != Tuya35Protocol.CmdSessKeyNegStart || first.Plaintext.Length != 16)
@@ -351,6 +407,11 @@ namespace Service
             if (finish.Command != Tuya35Protocol.CmdSessKeyNegFinish ||
                 !Tuya35Crypto.FixedTimeEquals(finish.Plaintext, Tuya35Crypto.HmacSha256(key, nonce)))
                 throw new IOException("bad session finish");
+            if (lateFinishAck)
+            {
+                var ack=Tuya35Protocol.EncodeFrameV35(key,finish.Sequence,Tuya35Protocol.CmdSessKeyNegFinish,new byte[4]);
+                stream.Write(ack,0,ack.Length);
+            }
             return Tuya35Crypto.DeriveSessionKeyV35(key, first.Plaintext, nonce);
         }
 

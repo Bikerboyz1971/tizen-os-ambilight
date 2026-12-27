@@ -681,6 +681,26 @@
             "string",
             "null"
           ]
+        },
+        "firstFault": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "firstBreak": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "connectionAttempts": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "lateFinishAcks": {
+          "type": "integer",
+          "minimum": 0
         }
       }
     },

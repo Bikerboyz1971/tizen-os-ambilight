@@ -1468,6 +1468,16 @@ export interface LscTuyaOutputEnabled {
   staleFrames?: number
   preciseFallback?: boolean
   lastDisconnect?: string | null
+  firstFault?: string | null
+  firstBreak?: string | null
+  /**
+   * @minimum 0
+   */
+  connectionAttempts?: number
+  /**
+   * @minimum 0
+   */
+  lateFinishAcks?: number
 }
 
 export type LscTuyaOutputStatus = OutputDisabled | LscTuyaOutputEnabled

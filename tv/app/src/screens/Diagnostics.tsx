@@ -411,6 +411,7 @@ function Facts({ rows }: { rows: Fact[] }) {
 function Outputs({ link, controllers, prev }: { link: ServiceLink; controllers: Controller[]; prev: ServiceStatus | null }) {
   const status = link.kind === 'up' ? link.status : null;
   const esp = status?.esp32;
+  const lsc = status?.lscTuya?.enabled ? status.lscTuya : null;
   // As on Home: the listed hosts; while none is listed, the ones lost in this session.
   const listed = !esp?.enabled ? [] : controllers.filter((x) => x.present === esp.hosts.length > 0);
   const hh = status?.hyperhdr;
@@ -418,9 +419,26 @@ function Outputs({ link, controllers, prev }: { link: ServiceLink; controllers: 
 
   return (
     <StatusList label="Outputs">
-      {!esp ? <StatusLine tone="off" title="LED controller" detail="—" value="—" />
+      {lsc && (
+        <div class="diag-output">
+          <StatusLine tone={lsc.sessionReady ? 'ok' : 'warn'} title="Connexion LSC / Tuya 3.5"
+            detail={lsc.sessionReady ? 'Session active' : lsc.retryInSeconds ? `Reprise dans ${lsc.retryInSeconds}s` : 'Negociation / hors ligne'}
+            value={lsc.sessionReady ? 'OK' : 'Offline'} />
+          <Facts rows={[
+            ['Tentatives TCP', String(lsc.connectionAttempts ?? '—')],
+            ['Sessions / duree', `${lsc.sessions ?? '—'} / ${duration(lsc.sessionSeconds ?? 0)}`],
+            ['Erreurs 904/905/914', `${lsc.err904}/${lsc.err905}/${lsc.err914}`],
+            ['ACK 0x05 tardifs', String(lsc.lateFinishAcks ?? '—')],
+            ['Premier defaut', <span class="diag-wrap">{lsc.firstFault ?? 'Aucun'}</span>],
+            ['Premiere rupture', <span class="diag-wrap">{lsc.firstBreak ?? 'Aucune'}</span>],
+            ['Derniere panne', <span class="diag-wrap">{lsc.lastDisconnect ?? 'Aucune'}</span>],
+          ]} />
+          <p class="diag-muted">TX/RX : derniere emission/reponse et son age. HB : heartbeats envoyes/recus. Journal conserve pendant le service.</p>
+        </div>
+      )}
+      {!esp ? (lsc ? null : <StatusLine tone="off" title="LED controller" detail="—" value="—" />)
         : !esp.enabled ? <StatusLine tone="off" title="LED controllers" detail="Turned off in the output settings" value="Off" />
-          : !listed.length ? <StatusLine tone="warn" title="LED controller" detail="Searching the network" value="Not found" /> : null}
+          : !listed.length && !lsc ? <StatusLine tone="warn" title="LED controller" detail="Searching the network" value="Not found" /> : null}
       {listed.map((x, i) => {
         const row = controllerRow(x, controllerTitle(i, listed.length), status, prev);
         const m = x.metrics;
